@@ -1361,25 +1361,180 @@ exports.getTrendingSearches = async (req, res) => {
 //     }
 // };
 
-const STOP_WORDS = new Set(['&', 'and', 'or', 'the', 'in', 'on', 'at', 'to', 'for', 'of', 'a', 'an', 'is', 'by', 'with', 'from', 'all']);
+const STOP_WORDS = new Set([
+  '&', 'and', 'or', 'the', 'in', 'on', 'at', 'to', 'for', 'of', 'a', 'an', 'is', 'by', 'with', 'from', 'all', 'me', 'ko', 'ka', 'ke', 'ki'
+]);
+
+// Common spelling variations and synonyms (Hinglish + English eCommerce)
+const SYNONYM_MAP = {
+  'biscute': ['biscuit', 'biscut'],
+  'biscut': ['biscuit', 'biscute'],
+  'biscit': ['biscuit', 'biscut'],
+  'biskit': ['biscuit', 'biscut'],
+  'biskut': ['biscuit', 'biscut'],
+  'biscuit': ['biscut', 'biscute'],
+  'biscuits': ['biscuit', 'biscut'],
+  'namkin': ['namkeen'],
+  'namkeen': ['namkin'],
+  'numkeen': ['namkeen', 'namkin'],
+  'choclate': ['chocolate', 'choclet'],
+  'choclet': ['chocolate', 'choclate'],
+  'chocolate': ['choclate', 'choclet'],
+  'chocolates': ['chocolate', 'choclate'],
+  'noddle': ['noodles', 'noodle', 'maggi'],
+  'noddles': ['noodles', 'noodle', 'maggi'],
+  'nudles': ['noodles', 'noodle', 'maggi'],
+  'noodle': ['noodles', 'maggi'],
+  'noodles': ['noodle', 'maggi'],
+  'magi': ['maggi'],
+  'maggie': ['maggi'],
+  'chips': ['chip', 'wafers'],
+  'chip': ['chips', 'wafers'],
+  'sabun': ['soap', 'soaps'],
+  'soap': ['sabun', 'soaps'],
+  'soaps': ['soap', 'sabun'],
+  'pest': ['paste', 'toothpaste'],
+  'paste': ['pest', 'toothpaste'],
+  'toothpaste': ['paste', 'pest'],
+  'tel': ['oil'],
+  'oil': ['tel'],
+  'oils': ['oil', 'tel'],
+  'chawal': ['rice'],
+  'rice': ['chawal'],
+  'chini': ['sugar'],
+  'cheeni': ['sugar', 'chini'],
+  'sugar': ['chini', 'cheeni'],
+  'atta': ['flour', 'attah'],
+  'attah': ['atta', 'flour'],
+  'dal': ['daal', 'pulses'],
+  'daal': ['dal', 'pulses'],
+  'ghee': ['ghi'],
+  'ghi': ['ghee'],
+  'masala': ['masalla', 'spices'],
+  'masalla': ['masala'],
+  'shampoo': ['shampu'],
+  'shampu': ['shampoo'],
+  'kurti': ['kurtis', 'kurta'],
+  'kurtis': ['kurti', 'kurta'],
+  'kurta': ['kurti', 'kurtas'],
+  'shirt': ['shirts'],
+  'shirts': ['shirt'],
+  'tshirt': ['t-shirt', 'tee'],
+  't-shirt': ['tshirt', 'tee'],
+  'jeans': ['jean'],
+  'saree': ['sari'],
+  'sari': ['saree'],
+  'shoe': ['shoes', 'sneakers'],
+  'shoes': ['shoe'],
+  'sneakers': ['shoe', 'shoes'],
+  'watch': ['watches'],
+  'watches': ['watch'],
+  'cream': ['creme'],
+  'creme': ['cream'],
+  'powder': ['poudar'],
+  'poudar': ['powder'],
+  'colget': ['colgate'],
+  'colgate': ['colget'],
+  'parle': ['parleg'],
+  'parleg': ['parle'],
+  'dettol': ['detol'],
+  'detol': ['dettol'],
+  'lux': ['luks']
+};
+
+/**
+ * Reduce plurals / suffixes to singular root
+ */
+const stemWord = (word) => {
+  if (!word || word.length <= 3) return word;
+  let s = word.toLowerCase();
+  if (s.endsWith('ies') && s.length > 4) {
+    return s.slice(0, -3) + 'y';
+  }
+  if (s.endsWith('es') && s.length > 4) {
+    return s.slice(0, -2);
+  }
+  if (s.endsWith('s') && !s.endsWith('ss') && s.length > 3) {
+    return s.slice(0, -1);
+  }
+  if (s.endsWith('e') && s.length > 5) {
+    return s.slice(0, -1);
+  }
+  return s;
+};
+
+/**
+ * Extract tokens, synonyms, stems, and search phrases like Amazon/Flipkart
+ */
+const parseSearchQuery = (rawQuery) => {
+  if (!rawQuery || typeof rawQuery !== 'string') {
+    return {
+      raw: '',
+      clean: '',
+      words: [],
+      allTokens: [],
+      variations: []
+    };
+  }
+
+  const clean = rawQuery.toLowerCase().trim().replace(/['"`',!?;:()[\]{}<>@#$%^*+=~\\/]/g, ' ');
+  const rawWords = clean.split(/\s+/).filter(w => w.length > 0 && !STOP_WORDS.has(w));
+
+  const allTokens = new Set();
+  const variations = new Set();
+
+  if (clean.length > 0) {
+    allTokens.add(clean);
+  }
+
+  for (const w of rawWords) {
+    allTokens.add(w);
+    const stemmed = stemWord(w);
+    if (stemmed && stemmed !== w) {
+      allTokens.add(stemmed);
+      variations.add(stemmed);
+    }
+
+    if (SYNONYM_MAP[w]) {
+      for (const syn of SYNONYM_MAP[w]) {
+        allTokens.add(syn);
+        variations.add(syn);
+      }
+    }
+    if (stemmed && SYNONYM_MAP[stemmed]) {
+      for (const syn of SYNONYM_MAP[stemmed]) {
+        allTokens.add(syn);
+        variations.add(syn);
+      }
+    }
+
+    if (w.length >= 5) {
+      allTokens.add(w.substring(0, w.length - 1));
+    }
+  }
+
+  const normalizedWords = rawWords.map(w => {
+    if (SYNONYM_MAP[w] && SYNONYM_MAP[w][0]) return SYNONYM_MAP[w][0];
+    return stemWord(w);
+  });
+  const normalizedPhrase = normalizedWords.join(' ');
+  if (normalizedPhrase && normalizedPhrase !== clean) {
+    allTokens.add(normalizedPhrase);
+    variations.add(normalizedPhrase);
+  }
+
+  return {
+    raw: rawQuery,
+    clean,
+    words: rawWords.length > 0 ? rawWords : [clean],
+    allTokens: Array.from(allTokens).filter(t => t.length > 1),
+    variations: Array.from(variations).filter(v => v.length > 1)
+  };
+};
 
 const extractSearchStems = (text) => {
-    if (!text || typeof text !== 'string') return [];
-    const cleaned = text.toLowerCase().trim();
-    const words = cleaned
-        .split(/[^a-zA-Z0-9]+/)
-        .filter(w => w.length > 1 && !STOP_WORDS.has(w));
-    
-    const stems = [];
-    if (cleaned.length > 2 && !STOP_WORDS.has(cleaned)) {
-        stems.push(cleaned);
-    }
-    for (const w of words) {
-        if (!stems.includes(w)) {
-            stems.push(w);
-        }
-    }
-    return stems.length > 0 ? stems : [cleaned];
+  const parsed = parseSearchQuery(text);
+  return parsed.allTokens.length > 0 ? parsed.allTokens : [text.toLowerCase().trim()];
 };
 
 exports.searchProducts = async (req, res) => {
@@ -1412,25 +1567,12 @@ exports.searchProducts = async (req, res) => {
     ).catch(() => [[{ bv_generation_percentage: 80 }]]);
     const bvGenerationPct = (adminRow && adminRow[0] && adminRow[0].bv_generation_percentage) ? parseFloat(adminRow[0].bv_generation_percentage) : 80;
 
-    // --- Diagnostic DB Check for Debugging ---
+    // --- Category / Subcategory Detection (Soft resolution for query ranking boost) ---
+    let explicitCategoryId = categoryId || null;
+    let queryMatchedCategoryId = null;
+    let queryMatchedSubcategoryId = null;
+
     if (query && query.trim().length > 0) {
-      const [diagProducts] = await db.query(`SELECT id, name, is_active, is_deleted FROM products WHERE LOWER(name) LIKE ? LIMIT 5`, [`%${query.trim().toLowerCase()}%`]).catch(() => [[]]);
-      console.log(`[SEARCH DIAGNOSTIC] Products matching name LIKE '%${query}%':`, diagProducts);
-
-      const [diagSellerProds] = await db.query(`
-        SELECT sp.id as offer_id, sp.product_id, sp.selling_price, sp.is_active as sp_active, p.name 
-        FROM seller_products sp 
-        JOIN products p ON sp.product_id = p.id 
-        WHERE LOWER(p.name) LIKE ? LIMIT 5
-      `, [`%${query.trim().toLowerCase()}%`]).catch(() => [[]]);
-      console.log(`[SEARCH DIAGNOSTIC] Seller_products matching name LIKE '%${query}%':`, diagSellerProds);
-    }
-
-    // --- Exact Category / Subcategory Detection (For Trending Categories) ---
-    let matchedCategoryId = categoryId || null;
-    let matchedSubcategoryId = null;
-
-    if (!matchedCategoryId && query && query.trim().length > 0) {
       const trimmedQuery = query.trim().toLowerCase();
       const [catMatch] = await db.query(
         "SELECT id FROM product_categories WHERE LOWER(TRIM(name)) = ? AND (is_deleted = 0 OR is_deleted IS NULL) LIMIT 1",
@@ -1438,16 +1580,16 @@ exports.searchProducts = async (req, res) => {
       ).catch(() => [[]]);
 
       if (catMatch && catMatch.length > 0) {
-        matchedCategoryId = catMatch[0].id;
-        console.log(`[SEARCH] Query "${query}" resolved to exact Category ID: ${matchedCategoryId}`);
+        queryMatchedCategoryId = catMatch[0].id;
+        console.log(`[SEARCH] Query "${query}" matched category ID: ${queryMatchedCategoryId}`);
       } else {
         const [subCatMatch] = await db.query(
           "SELECT id, category_id FROM product_subcategories WHERE LOWER(TRIM(name)) = ? AND (is_deleted = 0 OR is_deleted IS NULL) LIMIT 1",
           [trimmedQuery]
         ).catch(() => [[]]);
         if (subCatMatch && subCatMatch.length > 0) {
-          matchedSubcategoryId = subCatMatch[0].id;
-          console.log(`[SEARCH] Query "${query}" resolved to exact Subcategory ID: ${matchedSubcategoryId}`);
+          queryMatchedSubcategoryId = subCatMatch[0].id;
+          console.log(`[SEARCH] Query "${query}" matched subcategory ID: ${queryMatchedSubcategoryId}`);
         }
       }
     }
@@ -1458,39 +1600,57 @@ exports.searchProducts = async (req, res) => {
       "(p.is_active = 1 OR p.is_active = TRUE)",
       "(sp.is_active = 1 OR sp.is_active = TRUE)",
       "sp.selling_price > 0",
-      "sp.quantity > 0"
+      // Include products with standalone quantity OR variant stock
+      "(sp.quantity > 0 OR sp.has_variants = 1 OR EXISTS (SELECT 1 FROM seller_product_variants spv WHERE spv.seller_product_id = sp.id AND spv.stock_quantity > 0))"
     ];
     let queryParams = [];
 
-    if (matchedCategoryId) {
+    // If categoryId was explicitly requested via category filter screen
+    if (explicitCategoryId) {
       whereClauses.push("p.category_id = ?");
-      queryParams.push(matchedCategoryId);
-    } else if (matchedSubcategoryId) {
-      whereClauses.push("p.subcategory_id = ?");
-      queryParams.push(matchedSubcategoryId);
-    } else if (query && query.trim().length > 0) {
-      const stems = extractSearchStems(query);
-      const searchConditions = stems
-        .map((stem) => {
-          const pat = `%${stem.toLowerCase()}%`;
-          queryParams.push(pat, pat, pat, pat, pat, pat, pat, pat);
-          return `(
-            LOWER(p.name) LIKE ? 
-            OR LOWER(p.description) LIKE ? 
-            OR LOWER(b.name) LIKE ? 
-            OR LOWER(c.name) LIKE ? 
-            OR LOWER(sc.name) LIKE ?
-            OR LOWER(sp.sku) LIKE ?
-            OR EXISTS (SELECT 1 FROM seller_product_variants spv_s WHERE spv_s.seller_product_id = sp.id AND (LOWER(spv_s.title) LIKE ? OR LOWER(spv_s.sku) LIKE ?))
-          )`;
-        })
-        .join(" OR ");
-      whereClauses.push(`(${searchConditions})`);
+      queryParams.push(explicitCategoryId);
     }
 
     if (brandId) {
       whereClauses.push("p.brand_id = ?");
       queryParams.push(brandId);
+    }
+
+    // Parse search query into tokens, synonyms, stems
+    const parsed = parseSearchQuery(query);
+    if (query && query.trim().length > 0 && parsed.allTokens.length > 0) {
+      const searchConditions = parsed.allTokens.map((token) => {
+        const pat = `%${token.toLowerCase()}%`;
+        queryParams.push(pat, pat, pat, pat, pat, pat, pat, pat);
+        return `(
+          LOWER(p.name) LIKE ? 
+          OR LOWER(p.description) LIKE ? 
+          OR LOWER(b.name) LIKE ? 
+          OR LOWER(c.name) LIKE ? 
+          OR LOWER(sc.name) LIKE ?
+          OR LOWER(sp.sku) LIKE ?
+          OR EXISTS (SELECT 1 FROM seller_product_variants spv_s WHERE spv_s.seller_product_id = sp.id AND (LOWER(spv_s.title) LIKE ? OR LOWER(spv_s.sku) LIKE ?))
+        )`;
+      });
+
+      // Also add Soundex match for phonetic typo tolerance on primary words
+      for (const w of parsed.words) {
+        if (w.length >= 4) {
+          searchConditions.push(`(SOUNDEX(p.name) = SOUNDEX(?) OR SOUNDEX(b.name) = SOUNDEX(?))`);
+          queryParams.push(w, w);
+        }
+      }
+
+      // If query matches a category, also include products from that category
+      if (queryMatchedCategoryId) {
+        searchConditions.push("p.category_id = ?");
+        queryParams.push(queryMatchedCategoryId);
+      } else if (queryMatchedSubcategoryId) {
+        searchConditions.push("p.subcategory_id = ?");
+        queryParams.push(queryMatchedSubcategoryId);
+      }
+
+      whereClauses.push(`(${searchConditions.join(" OR ")})`);
     }
 
     const isPincodeProvided = pincode && pincode !== 'ALL' && pincode !== 'null' && pincode !== 'undefined' && pincode !== '';
@@ -1508,19 +1668,19 @@ exports.searchProducts = async (req, res) => {
       queryParams.push(pincode);
     } else {
       // MODE 2: Pan-India Mode (ALL India)
-      // STRICTLY HIDE products that have specific local pincodes assigned (e.g. 828207) and no 'ALL' tag!
+      // Allow products that deliver Pan-India ('ALL', universal, or no restrictive pincodes)
       whereClauses.push(`(
         EXISTS (SELECT 1 FROM seller_product_pincodes spp_c WHERE spp_c.seller_product_id = sp.id AND spp_c.pincode = 'ALL')
-        OR (
-          NOT EXISTS (SELECT 1 FROM seller_product_pincodes spp_c WHERE spp_c.seller_product_id = sp.id AND spp_c.pincode != 'ALL')
-          AND (p.is_universal_pincode = 1 OR p.is_universal_pincode IS NULL OR NOT EXISTS (SELECT 1 FROM seller_product_pincodes spp_c WHERE spp_c.seller_product_id = sp.id))
-        )
+        OR p.is_universal_pincode = 1
+        OR p.is_universal_pincode IS NULL
+        OR NOT EXISTS (SELECT 1 FROM seller_product_pincodes spp_c WHERE spp_c.seller_product_id = sp.id)
+        OR NOT EXISTS (SELECT 1 FROM seller_product_pincodes spp_c WHERE spp_c.seller_product_id = sp.id AND spp_c.pincode != 'ALL')
       )`);
     }
 
     const whereString = `WHERE ${whereClauses.join(" AND ")}`;
 
-    // --- 3. Handle Sorting & Search Relevance ---
+    // --- 3. Handle Sorting & Flipkart/Amazon Relevance Engine ---
     let sortParts = [];
     const dataQueryParams = [...queryParams];
     let isExplicitSort = false;
@@ -1548,35 +1708,127 @@ exports.searchProducts = async (req, res) => {
         break;
     }
 
-    if (isPincodeProvided) {
-      sortParts.push(`(
-        CASE 
-          WHEN EXISTS (SELECT 1 FROM seller_product_pincodes spp_sort WHERE spp_sort.seller_product_id = sp.id AND spp_sort.pincode = ?) THEN 1
-          ELSE 2
-        END
-      )`);
-      dataQueryParams.push(pincode);
-    }
+    if (!isExplicitSort && query && query.trim().length > 0) {
+      const clean = parsed.clean;
+      const words = parsed.words;
+      const allTokens = parsed.allTokens;
+      const scoreClauses = [];
 
-    if (!isExplicitSort && query && query.trim().length > 0 && !matchedCategoryId && !matchedSubcategoryId) {
-      const trimmed = query.trim().toLowerCase();
-      const exactMatch = trimmed;
-      const startsWithPattern = `${trimmed}%`;
-      const containsPattern = `%${trimmed}%`;
+      // 1. Exact Name Match (Full Clean Query) -> +1500 points
+      scoreClauses.push(`(CASE WHEN LOWER(p.name) = ? THEN 1500 ELSE 0 END)`);
+      dataQueryParams.push(clean);
 
-      sortParts.push(`(
-        CASE 
-          WHEN LOWER(p.name) = ? THEN 1 
-          WHEN LOWER(p.name) LIKE ? THEN 2 
-          WHEN LOWER(p.name) LIKE ? THEN 3 
-          WHEN LOWER(p.description) LIKE ? THEN 4
-          ELSE 5 
-        END
-      )`);
-      dataQueryParams.push(exactMatch, startsWithPattern, containsPattern, containsPattern);
-    }
+      // 2. Exact Name Match (Normalized Phrase if different) -> +1400 points
+      if (parsed.variations.length > 0 && parsed.variations[parsed.variations.length - 1].includes(' ')) {
+        const normPhrase = parsed.variations[parsed.variations.length - 1];
+        scoreClauses.push(`(CASE WHEN LOWER(p.name) = ? THEN 1400 ELSE 0 END)`);
+        dataQueryParams.push(normPhrase);
+      }
 
-    if (!isExplicitSort) {
+      // 3. Name Starts With Full Query -> +800 points
+      scoreClauses.push(`(CASE WHEN LOWER(p.name) LIKE ? THEN 800 ELSE 0 END)`);
+      dataQueryParams.push(`${clean}%`);
+
+      // 4. Name Contains Full Query -> +500 points
+      scoreClauses.push(`(CASE WHEN LOWER(p.name) LIKE ? THEN 500 ELSE 0 END)`);
+      dataQueryParams.push(`%${clean}%`);
+
+      // 5. Normalized phrase in name -> +450 points
+      for (const v of parsed.variations) {
+        if (v.includes(' ')) {
+          scoreClauses.push(`(CASE WHEN LOWER(p.name) LIKE ? THEN 450 ELSE 0 END)`);
+          dataQueryParams.push(`%${v}%`);
+        }
+      }
+
+      // 6. ALL original query words match in Name (HUGE BOOST: +600 points)
+      if (words.length > 1) {
+        const allInTitleChecks = words.map(() => `LOWER(p.name) LIKE ?`).join(" AND ");
+        scoreClauses.push(`(CASE WHEN (${allInTitleChecks}) THEN 600 ELSE 0 END)`);
+        for (const w of words) {
+          dataQueryParams.push(`%${w}%`);
+        }
+
+        // Check all words or their stems/synonyms match in title (+500 points)
+        const allStemsInTitle = words.map(w => {
+          const syns = SYNONYM_MAP[w] || [];
+          const stem = stemWord(w);
+          const variants = Array.from(new Set([w, stem, ...syns]));
+          return `(${variants.map(() => `LOWER(p.name) LIKE ?`).join(" OR ")})`;
+        }).join(" AND ");
+        
+        scoreClauses.push(`(CASE WHEN (${allStemsInTitle}) THEN 500 ELSE 0 END)`);
+        for (const w of words) {
+          const syns = SYNONYM_MAP[w] || [];
+          const stem = stemWord(w);
+          const variants = Array.from(new Set([w, stem, ...syns]));
+          for (const v of variants) {
+            dataQueryParams.push(`%${v}%`);
+          }
+        }
+      }
+
+      // 7. Per-token Title Match (+120 points per matching token/word in title)
+      for (const token of allTokens.slice(0, 8)) {
+        scoreClauses.push(`(CASE WHEN LOWER(p.name) LIKE ? THEN 120 ELSE 0 END)`);
+        dataQueryParams.push(`%${token}%`);
+
+        // Word boundary match bonus (+60)
+        scoreClauses.push(`(CASE WHEN LOWER(p.name) LIKE ? OR LOWER(p.name) LIKE ? THEN 60 ELSE 0 END)`);
+        dataQueryParams.push(`${token}%`, `% ${token}%`);
+      }
+
+      // 8. Brand Name Match (+150 points)
+      for (const w of words) {
+        scoreClauses.push(`(CASE WHEN LOWER(b.name) LIKE ? THEN 150 ELSE 0 END)`);
+        dataQueryParams.push(`%${w}%`);
+      }
+
+      // 9. Category / Subcategory Match (+80 points)
+      for (const w of words) {
+        scoreClauses.push(`(CASE WHEN LOWER(c.name) LIKE ? OR LOWER(sc.name) LIKE ? THEN 80 ELSE 0 END)`);
+        dataQueryParams.push(`%${w}%`, `%${w}%`);
+      }
+
+      // 10. Query matched category bonus (+300 points)
+      if (queryMatchedCategoryId) {
+        scoreClauses.push(`(CASE WHEN p.category_id = ? THEN 300 ELSE 0 END)`);
+        dataQueryParams.push(queryMatchedCategoryId);
+      } else if (queryMatchedSubcategoryId) {
+        scoreClauses.push(`(CASE WHEN p.subcategory_id = ? THEN 300 ELSE 0 END)`);
+        dataQueryParams.push(queryMatchedSubcategoryId);
+      }
+
+      // 11. Description Match (+25 points)
+      for (const w of words) {
+        scoreClauses.push(`(CASE WHEN LOWER(p.description) LIKE ? THEN 25 ELSE 0 END)`);
+        dataQueryParams.push(`%${w}%`);
+      }
+
+      // 12. In-Stock Availability Bonus (+100 points)
+      scoreClauses.push(`(CASE WHEN (sp.quantity > 0 OR sp.has_variants = 1 OR EXISTS(SELECT 1 FROM seller_product_variants spv_st WHERE spv_st.seller_product_id = sp.id AND spv_st.stock_quantity > 0)) THEN 100 ELSE 0 END)`);
+
+      // 13. Local Pincode Serviceability Bonus (+150 points)
+      if (isPincodeProvided) {
+        scoreClauses.push(`(CASE WHEN EXISTS (SELECT 1 FROM seller_product_pincodes spp_sort WHERE spp_sort.seller_product_id = sp.id AND spp_sort.pincode = ?) THEN 150 ELSE 0 END)`);
+        dataQueryParams.push(pincode);
+      }
+
+      const relevanceFormula = `(${scoreClauses.join(" + ")})`;
+      sortParts.push(`${relevanceFormula} DESC`);
+      sortParts.push("p.popularity DESC");
+      sortParts.push("IFNULL(sp.avg_rating, IFNULL(p.avg_rating, 0)) DESC");
+      sortParts.push("sp.id DESC");
+    } else if (!isExplicitSort) {
+      if (isPincodeProvided) {
+        sortParts.push(`(
+          CASE 
+            WHEN EXISTS (SELECT 1 FROM seller_product_pincodes spp_sort WHERE spp_sort.seller_product_id = sp.id AND spp_sort.pincode = ?) THEN 1
+            ELSE 2
+          END
+        )`);
+        dataQueryParams.push(pincode);
+      }
       sortParts.push("p.popularity DESC, sp.id DESC");
     }
 
@@ -1697,7 +1949,7 @@ exports.searchProducts = async (req, res) => {
     // Get total count
     const countQuery = `SELECT COUNT(DISTINCT p.id) as total ${baseSelectAndJoins} ${whereString}`;
     const [countRows] = await db.query(countQuery, queryParams);
-    const totalProducts = countRows[0].total;
+    const totalProducts = countRows && countRows[0] && countRows[0].total ? countRows[0].total : 0;
 
     console.log(`[SEARCH DEBUG RESULT] Total Count=${totalProducts}, Output Products=${processedProducts.length}`);
     if (processedProducts.length > 0) {
@@ -1735,25 +1987,68 @@ exports.getSearchSuggestions = async (req, res) => {
   }
 
   try {
-    const raw = query.trim().toLowerCase();
-    const stems = extractSearchStems(raw);
-    const conditions = stems.map(() => `LOWER(p.name) LIKE ?`).join(" OR ");
-    const params = stems.map(s => `%${s}%`);
+    const parsed = parseSearchQuery(query);
+    if (!parsed.clean || parsed.allTokens.length === 0) {
+      return res.status(200).json({ status: true, data: [] });
+    }
 
-    const [suggestions] = await db.query(
-      `SELECT DISTINCT p.id, p.name 
-       FROM products p
-       JOIN seller_products sp ON p.id = sp.product_id
-       WHERE (p.is_active = 1 OR p.is_active = TRUE)
-         AND (p.is_deleted = 0 OR p.is_deleted IS NULL)
-         AND (sp.is_active = 1 OR sp.is_active = TRUE)
-         AND sp.selling_price > 0
-         AND sp.quantity > 0
-         AND (${conditions}) 
-       LIMIT 15`,
-      params
-    ).catch(async (e) => {
-      console.warn("getSearchSuggestions query fallback:", e.message);
+    const whereConditions = [
+      "(p.is_active = 1 OR p.is_active = TRUE)",
+      "(p.is_deleted = 0 OR p.is_deleted IS NULL)",
+      "(sp.is_active = 1 OR sp.is_active = TRUE)",
+      "sp.selling_price > 0",
+      "(sp.quantity > 0 OR sp.has_variants = 1 OR EXISTS (SELECT 1 FROM seller_product_variants spv WHERE spv.seller_product_id = sp.id AND spv.stock_quantity > 0))"
+    ];
+    const queryParams = [];
+
+    // Match conditions for allTokens
+    const tokenMatches = parsed.allTokens.map((token) => {
+      const pat = `%${token.toLowerCase()}%`;
+      queryParams.push(pat, pat, pat);
+      return `(LOWER(p.name) LIKE ? OR LOWER(b.name) LIKE ? OR LOWER(c.name) LIKE ?)`;
+    });
+
+    if (parsed.words.length > 0) {
+      for (const w of parsed.words) {
+        if (w.length >= 4) {
+          tokenMatches.push(`(SOUNDEX(p.name) = SOUNDEX(?) OR SOUNDEX(b.name) = SOUNDEX(?))`);
+          queryParams.push(w, w);
+        }
+      }
+    }
+
+    whereConditions.push(`(${tokenMatches.join(" OR ")})`);
+
+    // Suggestions Relevance Ordering
+    const orderParams = [];
+    const scoreParts = [
+      `CASE WHEN LOWER(p.name) = ? THEN 1000 ELSE 0 END`,
+      `CASE WHEN LOWER(p.name) LIKE ? THEN 600 ELSE 0 END`,
+      `CASE WHEN LOWER(p.name) LIKE ? THEN 300 ELSE 0 END`
+    ];
+    orderParams.push(parsed.clean, `${parsed.clean}%`, `%${parsed.clean}%`);
+
+    if (parsed.words.length > 1) {
+      const allWords = parsed.words.map(() => `LOWER(p.name) LIKE ?`).join(" AND ");
+      scoreParts.push(`CASE WHEN (${allWords}) THEN 400 ELSE 0 END`);
+      for (const w of parsed.words) {
+        orderParams.push(`%${w}%`);
+      }
+    }
+
+    const suggestionQuery = `
+      SELECT DISTINCT p.id, p.name 
+      FROM products p
+      JOIN seller_products sp ON p.id = sp.product_id
+      LEFT JOIN brands b ON p.brand_id = b.id
+      LEFT JOIN product_categories c ON p.category_id = c.id
+      WHERE ${whereConditions.join(" AND ")}
+      ORDER BY (${scoreParts.join(" + ")}) DESC, p.popularity DESC, sp.id DESC
+      LIMIT 15
+    `;
+
+    const [suggestions] = await db.query(suggestionQuery, [...queryParams, ...orderParams]).catch(async (e) => {
+      console.warn("getSearchSuggestions fallback:", e.message);
       const [fallback] = await db.query(
         `SELECT DISTINCT p.id, p.name 
          FROM products p
@@ -1762,10 +2057,9 @@ exports.getSearchSuggestions = async (req, res) => {
            AND (p.is_deleted = 0 OR p.is_deleted IS NULL)
            AND (sp.is_active = 1 OR sp.is_active = TRUE)
            AND sp.selling_price > 0
-           AND sp.quantity > 0
            AND p.name LIKE ? 
          LIMIT 10`,
-        [`%${raw}%`]
+        [`%${parsed.clean}%`]
       );
       return [fallback];
     });
