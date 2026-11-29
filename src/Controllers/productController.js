@@ -1855,13 +1855,15 @@ exports.searchProducts = async (req, res) => {
 
     // Actual Data SQL
     const dataQuery = `
-            SELECT DISTINCT
+            SELECT
                 p.id as product_id, 
                 p.name, 
                 p.main_image_url, 
                 p.description, 
                 p.gallery_image_urls,
                 b.name as brand_name, 
+                c.name as category_name,
+                sc.name as subcategory_name,
                 sp.id as offer_id, 
                 sp.selling_price, 
                 sp.mrp, 
@@ -2037,13 +2039,14 @@ exports.getSearchSuggestions = async (req, res) => {
     }
 
     const suggestionQuery = `
-      SELECT DISTINCT p.id, p.name 
+      SELECT p.id, p.name 
       FROM products p
       JOIN seller_products sp ON p.id = sp.product_id
       LEFT JOIN brands b ON p.brand_id = b.id
       LEFT JOIN product_categories c ON p.category_id = c.id
       WHERE ${whereConditions.join(" AND ")}
-      ORDER BY (${scoreParts.join(" + ")}) DESC, p.popularity DESC, sp.id DESC
+      GROUP BY p.id, p.name, p.popularity
+      ORDER BY (${scoreParts.join(" + ")}) DESC, p.popularity DESC
       LIMIT 15
     `;
 
