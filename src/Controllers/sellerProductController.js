@@ -686,6 +686,54 @@ function saveBase64Image(base64Str) {
 }
 
 
+/**
+ * Insert or replace variants for a seller offer while persisting purchase_price and active status.
+ */
+async function syncOfferVariants(connection, offerId, productId, rawVariants, defaults = {}, replaceExisting = false) {
+    let variantsList = rawVariants;
+    if (typeof variantsList === 'string') {
+        try { variantsList = JSON.parse(variantsList); } catch (e) { variantsList = []; }
+    }
+    if (!Array.isArray(variantsList)) return;
+
+    await connection.query('ALTER TABLE seller_product_variants MODIFY COLUMN product_id INT NULL').catch(() => {});
+    await connection.query('ALTER TABLE seller_product_variants MODIFY COLUMN variant_image_url LONGTEXT NULL').catch(() => {});
+    await connection.query('ALTER TABLE seller_product_variants ADD COLUMN purchase_price DECIMAL(10,2) DEFAULT 0.00').catch(() => {});
+    await connection.query('ALTER TABLE seller_product_variants ADD COLUMN is_active TINYINT(1) DEFAULT 1').catch(() => {});
+
+    if (replaceExisting) {
+        await connection.query('DELETE FROM seller_product_variants WHERE seller_product_id = ?', [offerId]);
+    }
+
+    const toNum = (val, fallback) => (val !== undefined && val !== null && val !== '' ? parseFloat(val) : parseFloat(fallback || 0));
+    const toInt = (val, fallback) => (val !== undefined && val !== null && val !== '' ? parseInt(val, 10) : parseInt(fallback || 0, 10));
+
+    let insertedCount = 0;
+    for (const v of variantsList) {
+        if (v && (v.title || v.size || v.color || v.price !== undefined)) {
+            let vImg = v.variant_image_url || v.image_url || null;
+            if (vImg && typeof vImg === 'string' && vImg.startsWith('data:image/')) {
+                vImg = saveBase64Image(vImg) || null;
+            }
+            const vActive = (v.is_active === 0 || v.is_active === false || v.is_active === '0' || v.is_active === 'false') ? 0 : 1;
+            const vTitle = v.title || `${v.color || ''} ${v.size || ''}`.trim() || 'Variant';
+            const vPrice = toNum(v.price ?? v.selling_price, defaults.sellingPrice);
+            const vMrp = toNum(v.mrp, defaults.mrp);
+            const vPurchasePrice = toNum(v.purchase_price, defaults.purchasePrice);
+            const vQty = toInt(v.quantity ?? v.stock_quantity, defaults.quantity);
+
+            await connection.query(
+                `INSERT INTO seller_product_variants (seller_product_id, product_id, title, color, size, sku, price, mrp, purchase_price, stock_quantity, variant_image_url, is_active) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+                [offerId, productId || null, vTitle, v.color || null, v.size || null, v.sku || null, vPrice, vMrp, vPurchasePrice, vQty, vImg, vActive]
+            ).catch((err) => console.error('[Variant Insert Warning]:', err.message));
+            insertedCount++;
+        }
+    }
+
+    const hasVariants = insertedCount > 0 ? 1 : 0;
+    await connection.query('UPDATE seller_products SET has_variants = ? WHERE id = ?', [hasVariants, offerId]).catch(() => {});
+}
+
 exports.addSellerOffer = async (req, res) => {
     const loggedInUser = req.user; 
     const connection = await db.getConnection();
@@ -745,23 +793,8 @@ exports.addSellerOffer = async (req, res) => {
             await connection.query('INSERT INTO seller_product_pincodes (seller_product_id, pincode) VALUES ?', [pincodeValues]);
         }
 
-        let variantsList = req.body.variants;
-        if (typeof variantsList === 'string') {
-            try { variantsList = JSON.parse(variantsList); } catch(e) { variantsList = []; }
-        }
-        if (Array.isArray(variantsList) && variantsList.length > 0) {
-            for (const v of variantsList) {
-                if (v && (v.title || v.size || v.color || v.price)) {
-                    const vImg = saveBase64Image(v.variant_image_url || v.image_url) || null;
-                    const vActive = (v.is_active === 0 || v.is_active === false || v.is_active === '0' || v.is_active === 'false') ? 0 : 1;
-                    await connection.query('ALTER TABLE seller_product_variants ADD COLUMN purchase_price DECIMAL(10,2) DEFAULT 0.00').catch(() => {});
-                    await connection.query('ALTER TABLE seller_product_variants ADD COLUMN is_active TINYINT(1) DEFAULT 1').catch(() => {});
-                    await connection.query(
-                        `INSERT INTO seller_product_variants (seller_product_id, title, color, size, sku, price, mrp, stock_quantity, variant_image_url, is_active) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-                        [newOfferId, v.title || `${v.color || ''} ${v.size || ''}`.trim() || 'Variant', v.color || null, v.size || null, v.sku || null, parseFloat(v.price || sellingPrice || 0), parseFloat(v.mrp || mrp || 0), parseInt(v.quantity || v.stock_quantity || quantity || 0, 10), vImg, vActive]
-                    ).catch(() => {});
-                }
-            }
+        if (req.body.variants !== undefined) {
+            await syncOfferVariants(connection, newOfferId, productId, req.body.variants, { sellingPrice, mrp, purchasePrice, quantity }, false);
         }
 
         await connection.commit();
@@ -1041,33 +1074,7 @@ exports.updateSellerOffer = async (req, res) => {
         }
 
         if (req.body.variants !== undefined) {
-            let variantsList = req.body.variants;
-            if (typeof variantsList === 'string') {
-                try { variantsList = JSON.parse(variantsList); } catch(e) { variantsList = []; }
-            }
-            if (Array.isArray(variantsList)) {
-                await connection.query('ALTER TABLE seller_product_variants MODIFY COLUMN product_id INT NULL').catch(() => {});
-                await connection.query('ALTER TABLE seller_product_variants MODIFY COLUMN variant_image_url LONGTEXT NULL').catch(() => {});
-                await connection.query('DELETE FROM seller_product_variants WHERE seller_product_id = ?', [id]);
-
-                await connection.query('ALTER TABLE seller_product_variants ADD COLUMN purchase_price DECIMAL(10,2) DEFAULT 0.00').catch(() => {});
-                    await connection.query('ALTER TABLE seller_product_variants ADD COLUMN is_active TINYINT(1) DEFAULT 1').catch(() => {});
-                for (const v of variantsList) {
-                    if (v && (v.title || v.size || v.color || v.price)) {
-                        let vImg = v.variant_image_url || v.image_url || null;
-                        if (vImg && typeof vImg === 'string' && vImg.startsWith('data:image/')) {
-                            vImg = saveBase64Image(vImg) || null;
-                        }
-                        const vActive = (v.is_active === 0 || v.is_active === false || v.is_active === '0' || v.is_active === 'false') ? 0 : 1;
-                        await connection.query(
-                            `INSERT INTO seller_product_variants (seller_product_id, product_id, title, color, size, sku, price, mrp, stock_quantity, variant_image_url, is_active) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-                            [id, matchedProductId, v.title || `${v.color || ''} ${v.size || ''}`.trim() || 'Variant', v.color || null, v.size || null, v.sku || null, parseFloat(v.price || sellingPrice || 0), parseFloat(v.mrp || mrp || 0), parseInt(v.quantity || v.stock_quantity || quantity || 0, 10), vImg, vActive]
-                        ).catch((err) => console.error('[Variant Insert Warning]:', err.message));
-                    }
-                }
-                const hasVariants = variantsList.length > 0 ? 1 : 0;
-                await connection.query('UPDATE seller_products SET has_variants = ? WHERE id = ?', [hasVariants, id]).catch(() => {});
-            }
+            await syncOfferVariants(connection, id, matchedProductId, req.body.variants, { sellingPrice, mrp, purchasePrice, quantity }, true);
         }
 
         await connection.commit();

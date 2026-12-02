@@ -305,7 +305,7 @@ exports.createMasterProduct = async (req, res) => {
     } = req.body;
 
     const mainImage = req.files?.main_image?.[0];
-    const galleryImages = req.files?.gallery_images || [];
+    const galleryImages = req.files?.['gallery_images[]'] || req.files?.gallery_images || [];
 
     // 1. Basic Validation
     if (!name || !categoryId || !brandId || !hsnCodeId || !mainImage) {
@@ -433,7 +433,7 @@ exports.createMasterProduct = async (req, res) => {
   } catch (error) {
     // Cleanup files on error
     if (req.files?.main_image?.[0]) deleteFile(req.files.main_image[0].path);
-    (req.files?.gallery_images || []).forEach((file) => deleteFile(file.path));
+    (req.files?.['gallery_images[]'] || req.files?.gallery_images || []).forEach((file) => deleteFile(file.path));
 
     console.error("Error creating master product:", error);
     res
@@ -551,18 +551,19 @@ exports.getAllMasterProducts = async (req, res) => {
   try {
     const page = parseInt(req.query.page, 10) || 1;
     const limit = parseInt(req.query.limit, 10) || 10;
-    const search = req.query.search || "";
+    const search = (req.query.search || "").trim();
+    const unlistedOnly = req.query.unlistedOnly === "true" || req.query.unlistedOnly === "1";
     const offset = (page - 1) * limit;
-    const searchPattern = `%${search}%`;
+    const searchPattern = `%${search.toLowerCase()}%`;
 
     // --- Dynamic Filter Clauses ---
     let whereClause = `
       WHERE 
-          p.is_deleted = FALSE 
-          AND p.is_approved = TRUE
-          AND (p.name LIKE ? OR b.name LIKE ?)
+          (p.is_deleted = FALSE OR p.is_deleted IS NULL)
+          AND (p.is_approved = TRUE OR p.is_approved = 1)
+          AND (LOWER(p.name) LIKE ? OR LOWER(IFNULL(b.name, '')) LIKE ? OR LOWER(IFNULL(c.name, '')) LIKE ?)
     `;
-    const queryParams = [searchPattern, searchPattern];
+    const queryParams = [searchPattern, searchPattern, searchPattern];
 
     if (req.query.subcategoryId) {
       whereClause += ` AND p.subcategory_id = ?`;
@@ -571,6 +572,25 @@ exports.getAllMasterProducts = async (req, res) => {
     if (req.query.categoryId) {
       whereClause += ` AND p.category_id = ?`;
       queryParams.push(req.query.categoryId);
+    }
+
+    if (unlistedOnly) {
+      let currentSellerId = null;
+      if (req.user && req.user.id && req.user.role) {
+        const [sellerRows] = await db.query(
+          "SELECT id FROM sellers WHERE sellerable_id = ? AND sellerable_type = ? LIMIT 1",
+          [req.user.id, req.user.role]
+        ).catch(() => [[]]);
+        if (sellerRows && sellerRows.length > 0) {
+          currentSellerId = sellerRows[0].id;
+        }
+      }
+      if (currentSellerId) {
+        whereClause += ` AND NOT EXISTS (SELECT 1 FROM seller_products sp_ex WHERE sp_ex.product_id = p.id AND (sp_ex.is_active = 1 OR sp_ex.is_active = TRUE OR sp_ex.seller_id = ?))`;
+        queryParams.push(currentSellerId);
+      } else {
+        whereClause += ` AND NOT EXISTS (SELECT 1 FROM seller_products sp_ex WHERE sp_ex.product_id = p.id AND (sp_ex.is_active = 1 OR sp_ex.is_active = TRUE))`;
+      }
     }
 
     const dataQuery = `
@@ -602,7 +622,7 @@ exports.getAllMasterProducts = async (req, res) => {
           -- Subquery for Display Name
           CONCAT(
               p.name,
-              ' (Brand: ', b.name, ')',
+              IF(b.name IS NOT NULL AND b.name != '', CONCAT(' (Brand: ', b.name, ')'), ''),
               IFNULL(
                   (SELECT CONCAT(' (', GROUP_CONCAT(av.value SEPARATOR ', '), ')')
                    FROM product_attributes pa
@@ -634,9 +654,10 @@ exports.getAllMasterProducts = async (req, res) => {
     }));
 
     const countQuery = `
-        SELECT COUNT(*) as total 
+        SELECT COUNT(DISTINCT p.id) as total 
         FROM products p
         LEFT JOIN brands b ON p.brand_id = b.id
+        LEFT JOIN product_categories c ON p.category_id = c.id
         ${whereClause}
     `;
     const [countRows] = await db.query(countQuery, queryParams);
@@ -837,7 +858,7 @@ exports.updateMasterProduct = async (req, res) => {
   } = req.body;
 
   const newMainImage = req.files?.main_image?.[0];
-  const newGalleryMedia = req.files?.['gallery_images[]'] || [];
+  const newGalleryMedia = req.files?.['gallery_images[]'] || req.files?.gallery_images || [];
 
   const connection = await db.getConnection();
   try {
@@ -874,10 +895,10 @@ exports.updateMasterProduct = async (req, res) => {
 
     // --- 3. ROBUST GALLERY LOGIC (Images + Videos) ---
     let finalGallery = [];
-    const currentDbGallery = JSON.parse(existingProduct.gallery_image_urls || "[]");
+    const currentDbGallery = safeJsonParse(existingProduct.gallery_image_urls, []);
 
-    if (existingGalleryUrls) {
-      const keptUrls = typeof existingGalleryUrls === 'string' ? JSON.parse(existingGalleryUrls) : existingGalleryUrls;
+    if (existingGalleryUrls !== undefined) {
+      const keptUrls = safeJsonParse(existingGalleryUrls, []);
       const toDelete = currentDbGallery.filter(url => !keptUrls.includes(url));
       toDelete.forEach(url => NewdeleteFile(url));
       finalGallery = [...keptUrls];
@@ -890,8 +911,13 @@ exports.updateMasterProduct = async (req, res) => {
     }
 
     if (newGalleryMedia.length > 0) {
-      const newUrls = newGalleryMedia.map(NewgetRelativeUrl);
+      const newUrls = newGalleryMedia.map(NewgetRelativeUrl).filter(Boolean);
       finalGallery = [...finalGallery, ...newUrls];
+    }
+
+    if (existingGalleryUrls !== undefined || newGalleryMedia.length > 0) {
+      fields.push("gallery_image_urls = ?");
+      values.push(JSON.stringify(finalGallery));
     }
 
     if (req.body.delivery_type !== undefined || req.body.is_universal_pincode !== undefined || req.body.is_pan_india !== undefined) {
@@ -924,7 +950,14 @@ exports.updateMasterProduct = async (req, res) => {
         // NOTE: Do NOT auto-create a seller_products record here. 
         // Updating a Master Product catalog item should NEVER automatically create an inventory offer or go live on the app.
         if (sellerProductIds.length > 0) {
+            await connection.query('ALTER TABLE seller_product_variants ADD COLUMN purchase_price DECIMAL(10,2) DEFAULT 0.00').catch(() => {});
+            await connection.query('ALTER TABLE seller_product_variants ADD COLUMN is_active TINYINT(1) DEFAULT 1').catch(() => {});
             for (const spId of sellerProductIds) {
+                const [existingVars] = await connection.query(
+                    'SELECT id, sku, title, color, size, purchase_price, is_active FROM seller_product_variants WHERE seller_product_id = ?',
+                    [spId]
+                ).catch(() => [[]]);
+
                 await connection.query('UPDATE seller_products SET has_variants = ? WHERE id = ?', [hasVariants ? 1 : 0, spId]).catch(() => {});
                 await connection.query('DELETE FROM seller_product_variants WHERE seller_product_id = ?', [spId]);
                 if (hasVariants && Array.isArray(variantsList) && variantsList.length > 0) {
@@ -934,22 +967,37 @@ exports.updateMasterProduct = async (req, res) => {
                         if (typeof vImgs === 'string') {
                             try { vImgs = JSON.parse(vImgs); } catch (e) { vImgs = [vImgs]; }
                         }
+                        const vTitle = v.title || `${v.size || ''} ${v.color || ''}`.trim() || 'Variant';
+                        const matchedOld = (existingVars || []).find(ev =>
+                            (v.id && ev.id === v.id) ||
+                            (v.sku && ev.sku && ev.sku === v.sku) ||
+                            (ev.title === vTitle && (ev.color || null) === (v.color || null) && (ev.size || null) === (v.size || null))
+                        );
+                        const vPurchasePrice = v.purchase_price !== undefined && v.purchase_price !== null && v.purchase_price !== ''
+                            ? parseFloat(v.purchase_price)
+                            : parseFloat(matchedOld?.purchase_price || 0);
+                        const vActive = v.is_active !== undefined
+                            ? ((v.is_active === 0 || v.is_active === false || v.is_active === '0' || v.is_active === 'false') ? 0 : 1)
+                            : (matchedOld?.is_active !== undefined ? matchedOld.is_active : 1);
+
                         return [
                             spId,
                             id,
-                            v.title || `${v.size || ''} ${v.color || ''}`.trim() || 'Variant',
+                            vTitle,
                             v.color || null,
                             v.size || null,
                             v.sku || null,
                             parseFloat(v.price || v.selling_price || 0),
                             parseFloat(v.mrp || 0),
+                            vPurchasePrice,
                             parseInt(v.quantity || v.stock_quantity || 10, 10),
                             vImg,
-                            JSON.stringify(vImgs)
+                            JSON.stringify(vImgs),
+                            vActive
                         ];
                     });
                     await connection.query(
-                        'INSERT INTO seller_product_variants (seller_product_id, product_id, title, color, size, sku, price, mrp, stock_quantity, variant_image_url, variant_image_urls) VALUES ?',
+                        'INSERT INTO seller_product_variants (seller_product_id, product_id, title, color, size, sku, price, mrp, purchase_price, stock_quantity, variant_image_url, variant_image_urls, is_active) VALUES ?',
                         [variantValues]
                     );
                 }
