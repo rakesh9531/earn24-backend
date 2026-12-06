@@ -231,9 +231,14 @@ app.use('/public', express.static(path.join(__dirname, 'public')));
 // Handle API routes
 const shareController = require('./src/Controllers/shareController');
 
-// Public Share Landing & Deep Link Preview Route
+// Public Share Landing, App Links & Deferred Referral Routes
+app.get('/.well-known/assetlinks.json', shareController.getAssetLinks);
 app.get('/share/product/:id', shareController.renderProductShare);
 app.get('/product/:id', shareController.renderProductShare);
+app.get('/ref/:code', shareController.renderReferralShare);
+app.get('/invite/:code', shareController.renderReferralShare);
+app.get('/share/referral/:code', shareController.renderReferralShare);
+app.get('/signup', shareController.renderReferralShare);
 
 app.use('/api', apiRouter);
 
