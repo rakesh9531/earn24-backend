@@ -609,6 +609,8 @@ const db = require('../../db');
 const SellerProduct = require('../Models/sellerProductModel');
 const path = require('path');
 const fs = require('fs');
+const { buildVariantBvSqlExpr } = require('../utils/bvCalculator');
+const { extractRelatedKeywords, rankRelatedCandidates } = require('../utils/relatedProductsHelper');
 
 const ensureSellerProductColumns = async (targetDb = db) => {
     try {
@@ -1519,18 +1521,45 @@ exports.getRelatedProducts = async (req, res) => {
     if (!productId) return res.status(400).json({ status: false, message: "Product ID is required." });
 
     try {
-        let [productRows] = await db.query('SELECT category_id, id FROM products WHERE id = ? OR id = (SELECT product_id FROM seller_products WHERE id = ? LIMIT 1)', [productId, productId]);
+        const [productRows] = await db.query(
+            `SELECT p.id, p.name, p.category_id, p.subcategory_id, p.brand_id,
+                    psc.name AS subcategory_name, b.name AS brand_name
+             FROM products p
+             LEFT JOIN product_subcategories psc ON p.subcategory_id = psc.id
+             LEFT JOIN brands b ON p.brand_id = b.id
+             WHERE p.id = ? OR p.id = (SELECT product_id FROM seller_products WHERE id = ? LIMIT 1)
+             LIMIT 1`,
+            [productId, productId]
+        );
         if (productRows.length === 0) return res.status(404).json({ status: false, message: "Original product not found." });
-        const categoryId = productRows[0].category_id;
-        const masterProductId = productRows[0].id;
+
+        const sourceProduct = productRows[0];
+        const keywords = extractRelatedKeywords(
+            sourceProduct.name,
+            sourceProduct.subcategory_name,
+            sourceProduct.brand_name
+        ).slice(0, 6);
+
+        const [settingsRows] = await db.query(
+            "SELECT setting_value FROM app_settings WHERE setting_key = 'bv_generation_pct_of_profit'"
+        );
+        const bvGenerationPct = settingsRows[0] ? parseFloat(settingsRows[0].setting_value) : 80.0;
+        const variantBvExpr = buildVariantBvSqlExpr(bvGenerationPct);
 
         const baseSelect = `
             p.id as product_id, p.name, p.main_image_url, p.description, p.gallery_image_urls,
-            b.name as brand_name, sp.id as offer_id, sp.selling_price, sp.mrp, sp.minimum_order_quantity,
-            COALESCE(m.business_name, s.display_name, 'Earn24 Official') as seller_name,
+            p.category_id, p.subcategory_id, p.brand_id, p.popularity,
+            psc.name as subcategory_name,
+            b.name as brand_name, sp.id as offer_id, sp.id as seller_product_id, sp.selling_price, sp.mrp, sp.minimum_order_quantity,
+            COALESCE(
+                NULLIF(m.business_name, ''),
+                NULLIF(m.owner_name, ''),
+                CASE WHEN s.display_name != 'Merchant' THEN NULLIF(s.display_name, '') ELSE NULL END,
+                'Earn24 Official'
+            ) as seller_name,
             (SELECT IFNULL(ROUND(AVG(rating), 1), 0) FROM product_reviews WHERE product_id = p.id AND status = 'APPROVED') AS avg_rating,
             (SELECT COUNT(*) FROM product_reviews WHERE product_id = p.id AND status = 'APPROVED') AS total_reviews,
-            GREATEST(0, IF(IFNULL(sp.admin_margin_percent, 0) > 0, (sp.selling_price * (IFNULL(sp.admin_margin_percent, 10.0) / 100)) * 0.80, ((sp.selling_price / (1 + (IFNULL(h.gst_percentage, 0) / 100))) - sp.purchase_price) * 0.80)) as bv_earned,
+            GREATEST(0, IF(IFNULL(sp.admin_margin_percent, 0) > 0, (sp.selling_price * (sp.admin_margin_percent / 100)) * (? / 100), ((sp.selling_price - IFNULL(sp.purchase_price, 0)) - ((sp.selling_price * IFNULL(h.gst_percentage, 0)) / 100)) * (? / 100))) as bv_earned,
             (
                 SELECT CONCAT('[', GROUP_CONCAT(JSON_OBJECT('attribute_name', attr.name, 'value', av.value)), ']') 
                 FROM product_attributes pa
@@ -1539,75 +1568,123 @@ exports.getRelatedProducts = async (req, res) => {
                 WHERE pa.product_id = p.id
             ) as attributes,
             (
-                SELECT CONCAT('[', GROUP_CONCAT(JSON_OBJECT('id', spv.id, 'title', spv.title, 'color', spv.color, 'size', spv.size, 'sku', spv.sku, 'price', spv.price, 'mrp', spv.mrp, 'purchase_price', IFNULL(spv.purchase_price, 0), 'stock_quantity', spv.stock_quantity, 'variant_image_url', spv.variant_image_url, 'variant_image_urls', spv.variant_image_urls)), ']')
-                FROM seller_product_variants spv WHERE spv.seller_product_id = sp.id
+                SELECT CONCAT('[', GROUP_CONCAT(JSON_OBJECT('id', spv.id, 'title', spv.title, 'color', spv.color, 'size', spv.size, 'sku', spv.sku, 'price', spv.price, 'mrp', spv.mrp, 'bv_earned', ${variantBvExpr}, 'stock_quantity', spv.stock_quantity, 'variant_image_url', spv.variant_image_url, 'variant_image_urls', spv.variant_image_urls)), ']')
+                FROM seller_product_variants spv WHERE spv.seller_product_id = sp.id AND (spv.is_active = TRUE OR spv.is_active IS NULL)
             ) as variants
         `;
 
-        let relatedRows = [];
-        if (isPincodeProvided) {
-            const strictPincodeQuery = `
-                SELECT * FROM (
-                    (SELECT 1 as priority, ${baseSelect} FROM seller_products sp JOIN sellers s ON sp.seller_id = s.id LEFT JOIN merchants m ON s.sellerable_id = m.id AND s.sellerable_type = 'Merchant' JOIN products p ON sp.product_id = p.id LEFT JOIN seller_product_pincodes spp ON sp.id = spp.seller_product_id LEFT JOIN brands b ON p.brand_id = b.id LEFT JOIN hsn_codes h ON p.hsn_code_id = h.id WHERE p.category_id = ? AND (spp.pincode = ? OR spp.pincode = 'ALL' OR spp.pincode IS NULL) AND p.id != ? AND sp.is_active = TRUE GROUP BY sp.id)
-                    UNION ALL
-                    (SELECT 2 as priority, ${baseSelect} FROM seller_products sp JOIN sellers s ON sp.seller_id = s.id LEFT JOIN merchants m ON s.sellerable_id = m.id AND s.sellerable_type = 'Merchant' JOIN products p ON sp.product_id = p.id LEFT JOIN seller_product_pincodes spp ON sp.id = spp.seller_product_id LEFT JOIN brands b ON p.brand_id = b.id LEFT JOIN hsn_codes h ON p.hsn_code_id = h.id WHERE (spp.pincode = ? OR spp.pincode = 'ALL' OR spp.pincode IS NULL) AND p.id != ? AND sp.is_active = TRUE AND p.id NOT IN (SELECT p_inner.id FROM seller_products sp_inner JOIN products p_inner ON sp_inner.product_id = p_inner.id LEFT JOIN seller_product_pincodes spp_inner ON sp_inner.id = spp_inner.seller_product_id WHERE p_inner.category_id = ? AND (spp_inner.pincode = ? OR spp_inner.pincode = 'ALL' OR spp_inner.pincode IS NULL)) GROUP BY sp.id)
-                ) as combined_results ORDER BY priority ASC, RAND() LIMIT ?
-            `;
-            const [rows] = await db.query(strictPincodeQuery, [categoryId, pincode, masterProductId, pincode, masterProductId, categoryId, pincode, G_LIMIT]);
-            relatedRows = rows;
-        } else {
-            const allProductsQuery = `
-                SELECT ${baseSelect} FROM seller_products sp 
-                JOIN sellers s ON sp.seller_id = s.id 
-                LEFT JOIN merchants m ON s.sellerable_id = m.id AND s.sellerable_type = 'Merchant'
-                JOIN products p ON sp.product_id = p.id 
-                LEFT JOIN brands b ON p.brand_id = b.id 
-                LEFT JOIN hsn_codes h ON p.hsn_code_id = h.id 
-                WHERE p.category_id = ? AND p.id != ? AND sp.is_active = TRUE 
-                  AND NOT EXISTS (SELECT 1 FROM seller_product_pincodes spp_check WHERE spp_check.seller_product_id = sp.id)
-                GROUP BY sp.id ORDER BY RAND() LIMIT ?
-            `;
-            const [rows] = await db.query(allProductsQuery, [categoryId, masterProductId, G_LIMIT]);
-            relatedRows = rows;
+        const baseJoins = `
+            FROM seller_products sp
+            JOIN sellers s ON sp.seller_id = s.id
+            LEFT JOIN merchants m ON s.sellerable_id = m.id AND s.sellerable_type = 'Merchant'
+            JOIN products p ON sp.product_id = p.id
+            LEFT JOIN product_subcategories psc ON p.subcategory_id = psc.id
+            LEFT JOIN brands b ON p.brand_id = b.id
+            LEFT JOIN hsn_codes h ON p.hsn_code_id = h.id
+        `;
+
+        const pincodeCondition = isPincodeProvided
+            ? `(p.is_universal_pincode = 1 OR EXISTS (SELECT 1 FROM seller_product_pincodes spp WHERE spp.seller_product_id = sp.id AND (spp.pincode = ? OR spp.pincode = 'ALL')) OR NOT EXISTS (SELECT 1 FROM seller_product_pincodes spp_check WHERE spp_check.seller_product_id = sp.id))`
+            : `(p.is_universal_pincode = 1 OR EXISTS (SELECT 1 FROM seller_product_pincodes spp_all WHERE spp_all.seller_product_id = sp.id AND spp_all.pincode = 'ALL') OR NOT EXISTS (SELECT 1 FROM seller_product_pincodes spp_check WHERE spp_check.seller_product_id = sp.id))`;
+        const pincodeParams = isPincodeProvided ? [pincode] : [];
+
+        const relevanceClauses = [];
+        const relevanceParams = [];
+        if (sourceProduct.subcategory_id) {
+            relevanceClauses.push('p.subcategory_id = ?');
+            relevanceParams.push(sourceProduct.subcategory_id);
+        }
+        if (sourceProduct.category_id) {
+            relevanceClauses.push('p.category_id = ?');
+            relevanceParams.push(sourceProduct.category_id);
+        }
+        if (sourceProduct.brand_id) {
+            relevanceClauses.push('p.brand_id = ?');
+            relevanceParams.push(sourceProduct.brand_id);
+        }
+        for (const kw of keywords) {
+            relevanceClauses.push("(LOWER(p.name) LIKE ? OR LOWER(IFNULL(psc.name, '')) LIKE ?)");
+            relevanceParams.push(`%${kw}%`, `%${kw}%`);
         }
 
-        // Fallback: If no products in same category, load active products from any category so "You Might Also Like" section is never empty
+        let relatedRows = [];
+        if (relevanceClauses.length > 0) {
+            const candidateQuery = `
+                SELECT ${baseSelect}
+                ${baseJoins}
+                WHERE p.id != ?
+                  AND p.is_active = TRUE
+                  AND p.is_deleted = FALSE
+                  AND sp.is_active = TRUE
+                  AND sp.selling_price > 0
+                  AND ${pincodeCondition}
+                  AND (${relevanceClauses.join(' OR ')})
+                ORDER BY
+                  (CASE
+                    WHEN p.subcategory_id = ? THEN 0
+                    WHEN p.category_id = ? THEN 1
+                    ELSE 2
+                  END),
+                  p.popularity DESC,
+                  sp.selling_price ASC
+                LIMIT 60
+            `;
+            const candidateParams = [
+                bvGenerationPct,
+                bvGenerationPct,
+                sourceProduct.id,
+                ...pincodeParams,
+                ...relevanceParams,
+                sourceProduct.subcategory_id || -1,
+                sourceProduct.category_id || -1,
+            ];
+            const [candidates] = await db.query(candidateQuery, candidateParams);
+            relatedRows = rankRelatedCandidates(candidates, sourceProduct, keywords, G_LIMIT);
+        }
+
+        // Last-resort fallback only if zero subcategory, keyword, category, or brand matches exist
         if (relatedRows.length === 0) {
             const fallbackQuery = `
-                SELECT ${baseSelect} FROM seller_products sp 
-                JOIN sellers s ON sp.seller_id = s.id 
-                LEFT JOIN merchants m ON s.sellerable_id = m.id AND s.sellerable_type = 'Merchant'
-                JOIN products p ON sp.product_id = p.id 
-                LEFT JOIN brands b ON p.brand_id = b.id 
-                LEFT JOIN hsn_codes h ON p.hsn_code_id = h.id 
-                WHERE p.id != ? AND sp.is_active = TRUE 
-                  AND NOT EXISTS (SELECT 1 FROM seller_product_pincodes spp_check WHERE spp_check.seller_product_id = sp.id)
-                GROUP BY sp.id ORDER BY RAND() LIMIT ?
+                SELECT ${baseSelect}
+                ${baseJoins}
+                WHERE p.id != ?
+                  AND p.is_active = TRUE
+                  AND p.is_deleted = FALSE
+                  AND sp.is_active = TRUE
+                  AND sp.selling_price > 0
+                  AND ${pincodeCondition}
+                ORDER BY p.popularity DESC, RAND()
+                LIMIT ?
             `;
-            const [fallbackRows] = await db.query(fallbackQuery, [masterProductId, G_LIMIT]);
-            relatedRows = fallbackRows;
+            const [fallbackRows] = await db.query(fallbackQuery, [
+                bvGenerationPct,
+                bvGenerationPct,
+                sourceProduct.id,
+                ...pincodeParams,
+                G_LIMIT,
+            ]);
+            relatedRows = rankRelatedCandidates(fallbackRows, sourceProduct, keywords, G_LIMIT);
         }
 
-        const processedData = relatedRows.map(row => {
-            let parsedAttr = [];
-            if (row.attributes) {
-                try { parsedAttr = typeof row.attributes === 'string' ? JSON.parse(row.attributes) : row.attributes; } catch (e) { parsedAttr = []; }
+        const safeParseArray = (val) => {
+            if (!val) return [];
+            if (Array.isArray(val)) return val;
+            try {
+                const parsed = typeof val === 'string' ? JSON.parse(val) : val;
+                return Array.isArray(parsed) ? parsed : [];
+            } catch (e) {
+                return [];
             }
-            let parsedGallery = [];
-            if (row.gallery_image_urls) {
-                try { parsedGallery = typeof row.gallery_image_urls === 'string' ? JSON.parse(row.gallery_image_urls) : row.gallery_image_urls; } catch (e) { parsedGallery = []; }
-            }
-            let parsedVars = [];
-            if (row.variants) {
-                try { parsedVars = typeof row.variants === 'string' ? JSON.parse(row.variants) : row.variants; } catch (e) { parsedVars = []; }
-            }
-            return {
-                ...row,
-                attributes: Array.isArray(parsedAttr) ? parsedAttr : [],
-                gallery_image_urls: Array.isArray(parsedGallery) ? parsedGallery : [],
-                variants: Array.isArray(parsedVars) ? parsedVars : []
-            };
-        });
+        };
+
+        const processedData = relatedRows.map(row => ({
+            ...row,
+            id: row.product_id,
+            bv_earned: parseFloat(row.bv_earned || 0).toFixed(2),
+            attributes: safeParseArray(row.attributes),
+            gallery_image_urls: safeParseArray(row.gallery_image_urls),
+            variants: safeParseArray(row.variants),
+        }));
 
         res.status(200).json({ status: true, data: processedData });
 
