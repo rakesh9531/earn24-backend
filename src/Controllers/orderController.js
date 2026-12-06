@@ -665,6 +665,18 @@ exports.updatePaymentMethod = async (req, res) => {
 };
 
 /**
+ * Determine whether an order item belongs to a Merchant seller (and not Admin/Central Hub).
+ */
+function isMerchantOrderItem(it) {
+    const st = (it.sellerable_type || '').toString().trim().toLowerCase();
+    if (st === 'merchant') return true;
+    if (st && st !== 'merchant') return false;
+    if (it.merchant_id) return true;
+    if (it.merchant_name && it.merchant_name !== 'Earn24 Admin') return true;
+    return false;
+}
+
+/**
  * Generates and downloads the invoice PDF for a specific order.
  */
 exports.downloadInvoice = async (req, res) => {
@@ -725,14 +737,6 @@ exports.downloadInvoice = async (req, res) => {
         `;
         const [itemRows] = await db.query(itemsQuery, [order.id]);
         
-        const isMerchantItem = (it) => {
-            const st = (it.sellerable_type || '').toString().trim().toLowerCase();
-            if (st === 'merchant') return true;
-            if (it.merchant_id || it.sellerable_id) return true;
-            if (it.merchant_name && it.merchant_name !== 'Earn24 Admin') return true;
-            return false;
-        };
-
         const isAdminRequester = (req.query.seller_type === 'admin') || 
                                  (['admin', 'superadmin', 'super_admin'].includes(role) && req.query.seller_type !== 'merchant');
         const isMerchantRequester = (req.query.seller_type === 'merchant') || (role === 'merchant') || Boolean(req.query.merchant_id);
@@ -747,14 +751,14 @@ exports.downloadInvoice = async (req, res) => {
             // Merchant only bills their own products
             const targetMerchantId = req.query.merchant_id || (role === 'merchant' ? requester?.id : null);
             targetItems = itemRows.filter(i => {
-                if (!isMerchantItem(i)) return false;
+                if (!isMerchantOrderItem(i)) return false;
                 if (!targetMerchantId) return true;
                 const itemMId = i.merchant_id || i.sellerable_id;
                 return String(itemMId) === String(targetMerchantId);
             });
         } else if (isAdminRequester) {
             // Admin only bills Admin / Central Hub products
-            targetItems = itemRows.filter(i => !isMerchantItem(i));
+            targetItems = itemRows.filter(i => !isMerchantOrderItem(i));
         }
 
         order.items = targetItems;
@@ -909,14 +913,6 @@ exports.downloadShippingLabel = async (req, res) => {
         `;
         const [itemRows] = await db.query(itemsQuery, [order.id]);
         
-        const isMerchantItem = (it) => {
-            const st = (it.sellerable_type || '').toString().trim().toLowerCase();
-            if (st === 'merchant') return true;
-            if (it.merchant_id || it.sellerable_id) return true;
-            if (it.seller_name && it.seller_name !== 'EARN24 Central Hub' && it.seller_name !== 'Earn24 Admin') return true;
-            return false;
-        };
-
         const isAdminRequester = (req.query.seller_type === 'admin') || 
                                  (['admin', 'superadmin', 'super_admin'].includes(role) && req.query.seller_type !== 'merchant');
         const isMerchantRequester = (req.query.seller_type === 'merchant') || (role === 'merchant') || Boolean(req.query.merchant_id);
@@ -930,13 +926,13 @@ exports.downloadShippingLabel = async (req, res) => {
         } else if (isMerchantRequester) {
             const targetMerchantId = req.query.merchant_id || (role === 'merchant' ? requester?.id : null);
             items = itemRows.filter(i => {
-                if (!isMerchantItem(i)) return false;
+                if (!isMerchantOrderItem(i)) return false;
                 if (!targetMerchantId) return true;
                 const itemMId = i.merchant_id || i.sellerable_id;
                 return String(itemMId) === String(targetMerchantId);
             });
         } else if (isAdminRequester) {
-            items = itemRows.filter(i => !isMerchantItem(i));
+            items = itemRows.filter(i => !isMerchantOrderItem(i));
         }
 
         const parcelTotal = items.reduce((sum, it) => sum + parseFloat(it.total_price || (it.price_per_unit * it.quantity) || 0), 0);
