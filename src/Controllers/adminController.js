@@ -1478,8 +1478,19 @@ exports.getAdminDashboardStats = async (req, res) => {
             // 1. COMPREHENSIVE FINANCIAL OVERVIEW
             db.query(`
                 SELECT 
-                    IFNULL(SUM(total_amount), 0) as grossRevenue,
-                    IFNULL(SUM(delivery_fee), 0) as totalDeliveryFeesCollected,
+                    /* All active/completed non-cancelled order GMV (excluding unpaid PENDING_PAYMENT attempts) */
+                    IFNULL(SUM(CASE 
+                        WHEN order_status NOT IN ('CANCELLED', 'PENDING_PAYMENT') THEN total_amount 
+                        ELSE 0 
+                    END), 0) as totalOrdersGmv,
+
+                    /* Pending/In-Transit Order Value (Placed/Confirmed/Shipped, not yet Delivered) */
+                    IFNULL(SUM(CASE 
+                        WHEN order_status NOT IN ('DELIVERED', 'CANCELLED', 'PENDING_PAYMENT', 'RETURNED') THEN total_amount 
+                        ELSE 0 
+                    END), 0) as activePipelineRevenue,
+
+                    IFNULL(SUM(CASE WHEN order_status = 'DELIVERED' THEN delivery_fee ELSE 0 END), 0) as totalDeliveryFeesCollected,
                     
                     /* Realized Cash: Money actually in Admin's possession */
                     IFNULL(SUM(CASE 
@@ -1494,15 +1505,21 @@ exports.getAdminDashboardStats = async (req, res) => {
                         ELSE 0 
                     END), 0) as cashOnStreet,
 
-                    /* Cost of Goods: What we owe to Sellers/Vendors for delivered items */
-                    (SELECT IFNULL(SUM(oi.quantity * sp.purchase_price), 0)
+                    /* Delivered Product Revenue: Matches Delivered Cost of Goods & Gross Profit scope */
+                    (SELECT IFNULL(SUM(oi.total_price), 0)
+                     FROM order_items oi
+                     JOIN orders o ON oi.order_id = o.id
+                     WHERE o.order_status = 'DELIVERED') as grossRevenue,
+
+                    /* Cost of Goods: Purchase cost for delivered items (variant-aware oi.purchase_price with base fallback) */
+                    (SELECT IFNULL(SUM(oi.quantity * COALESCE(NULLIF(oi.purchase_price, 0), IFNULL(sp.purchase_price, 0))), 0)
                      FROM order_items oi
                      JOIN seller_products sp ON oi.seller_product_id = sp.id
                      JOIN orders o ON oi.order_id = o.id
                      WHERE o.order_status = 'DELIVERED') as costOfGoods,
 
-                    /* Total Profit Potential (Gross Margin before commissions) */
-                    (SELECT IFNULL(SUM(oi.total_price - (oi.quantity * sp.purchase_price)), 0)
+                    /* Total Profit Potential (Delivered Revenue minus Cost of Goods before MLM commissions) */
+                    (SELECT IFNULL(SUM(oi.total_price - (oi.quantity * COALESCE(NULLIF(oi.purchase_price, 0), IFNULL(sp.purchase_price, 0)))), 0)
                      FROM order_items oi
                      JOIN seller_products sp ON oi.seller_product_id = sp.id
                      JOIN orders o ON oi.order_id = o.id
@@ -1619,6 +1636,9 @@ exports.getAdminDashboardStats = async (req, res) => {
             data: {
                 financials: {
                     grossRevenue: financialStats[0][0].grossRevenue,
+                    totalOrdersGmv: financialStats[0][0].totalOrdersGmv,
+                    activePipelineRevenue: financialStats[0][0].activePipelineRevenue,
+                    totalDeliveryFeesCollected: financialStats[0][0].totalDeliveryFeesCollected,
                     settledCash: financialStats[0][0].settledCash,
                     grossProfit: financialStats[0][0].grossProfit,
                     userLiability: mlmFinancials[0][0].totalUserLiability,
