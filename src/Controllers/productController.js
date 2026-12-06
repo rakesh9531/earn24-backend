@@ -2187,10 +2187,6 @@ exports.getProductForUser = async (req, res) => {
                     WHERE pa.product_id = p.id
                 ) as attributes,
                 (
-                    SELECT CONCAT('[', GROUP_CONCAT(JSON_OBJECT('id', spv.id, 'title', spv.title, 'color', spv.color, 'size', spv.size, 'sku', spv.sku, 'price', spv.price, 'mrp', spv.mrp, 'stock_quantity', spv.stock_quantity, 'variant_image_url', spv.variant_image_url, 'variant_image_urls', spv.variant_image_urls)), ']')
-                    FROM seller_product_variants spv WHERE (spv.seller_product_id = sp.id OR spv.product_id = p.id) AND (spv.is_active = 1 OR spv.is_active = TRUE OR spv.is_active IS NULL) AND spv.is_active != 0 AND spv.stock_quantity > 0
-                ) as variants,
-                (
                     ? = '' 
                     OR p.is_universal_pincode = 1
                     OR EXISTS (SELECT 1 FROM seller_product_pincodes spp_c WHERE spp_c.seller_product_id = sp.id AND spp_c.pincode = 'ALL')
@@ -2261,8 +2257,38 @@ exports.getProductForUser = async (req, res) => {
     // Parse JSON string fields into arrays safely for the frontend
     product.gallery_image_urls = safeJsonParse(product.gallery_image_urls);
     product.attributes = safeJsonParse(product.attributes) || [];
-    product.variants = safeJsonParse(product.variants) || [];
-    product.has_variants = Boolean(product.has_variants || (Array.isArray(product.variants) && product.variants.length > 0));
+
+    // Fetch active in-stock variants directly (avoids GROUP_CONCAT truncation and cross-offer stale variants)
+    let [variantRows] = await db.query(
+      `SELECT id, title, color, size, sku, price, mrp, stock_quantity, variant_image_url, variant_image_urls
+       FROM seller_product_variants
+       WHERE seller_product_id = ?
+         AND (is_active = 1 OR is_active = TRUE OR is_active IS NULL)
+         AND is_active != 0
+         AND stock_quantity > 0
+       ORDER BY id ASC`,
+      [product.offer_id]
+    ).catch(() => [[]]);
+
+    if ((!variantRows || variantRows.length === 0) && product.has_variants) {
+      const [legacyRows] = await db.query(
+        `SELECT id, title, color, size, sku, price, mrp, stock_quantity, variant_image_url, variant_image_urls
+         FROM seller_product_variants
+         WHERE product_id = ? AND seller_product_id IS NULL
+           AND (is_active = 1 OR is_active = TRUE OR is_active IS NULL)
+           AND is_active != 0
+           AND stock_quantity > 0
+         ORDER BY id ASC`,
+        [product.product_id]
+      ).catch(() => [[]]);
+      variantRows = legacyRows || [];
+    }
+
+    product.variants = (variantRows || []).map((v) => ({
+      ...v,
+      variant_image_urls: safeJsonParse(v.variant_image_urls, []),
+    }));
+    product.has_variants = Boolean(product.variants.length > 0);
 
     console.log(`[getProductForUser DEBUG SUCCESS] fetched product_id=${product.product_id}, offer_id=${product.offer_id}, warranty_type=${product.warranty_type}, warranty_months=${product.warranty_months}, warranty_period=${product.warranty_period}, warranty_covered=${product.warranty_covered_by}, has_return=${product.has_return_policy}, is_replacement=${product.is_replacement_available}`);
 

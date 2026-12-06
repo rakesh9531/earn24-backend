@@ -698,6 +698,7 @@ async function syncOfferVariants(connection, offerId, productId, rawVariants, de
 
     await connection.query('ALTER TABLE seller_product_variants MODIFY COLUMN product_id INT NULL').catch(() => {});
     await connection.query('ALTER TABLE seller_product_variants MODIFY COLUMN variant_image_url LONGTEXT NULL').catch(() => {});
+    await connection.query('ALTER TABLE seller_product_variants ADD COLUMN variant_image_urls LONGTEXT NULL').catch(() => {});
     await connection.query('ALTER TABLE seller_product_variants ADD COLUMN purchase_price DECIMAL(10,2) DEFAULT 0.00').catch(() => {});
     await connection.query('ALTER TABLE seller_product_variants ADD COLUMN is_active TINYINT(1) DEFAULT 1').catch(() => {});
 
@@ -715,16 +716,27 @@ async function syncOfferVariants(connection, offerId, productId, rawVariants, de
             if (vImg && typeof vImg === 'string' && vImg.startsWith('data:image/')) {
                 vImg = saveBase64Image(vImg) || null;
             }
+            let vImgs = v.variant_image_urls;
+            if (typeof vImgs === 'string') {
+                try { vImgs = JSON.parse(vImgs); } catch (e) { vImgs = vImgs ? [vImgs] : []; }
+            }
+            if (!Array.isArray(vImgs) || vImgs.length === 0) {
+                vImgs = vImg ? [vImg] : [];
+            } else if (vImg && !vImgs.includes(vImg)) {
+                vImgs = [vImg];
+            }
+
             const vActive = (v.is_active === 0 || v.is_active === false || v.is_active === '0' || v.is_active === 'false') ? 0 : 1;
-            const vTitle = v.title || `${v.color || ''} ${v.size || ''}`.trim() || 'Variant';
+            const attrTitle = [v.color, v.size].map(s => (s || '').trim()).filter(Boolean).join(' ');
+            const vTitle = attrTitle || (v.title || '').trim() || 'Variant';
             const vPrice = toNum(v.price ?? v.selling_price, defaults.sellingPrice);
             const vMrp = toNum(v.mrp, defaults.mrp);
             const vPurchasePrice = toNum(v.purchase_price, defaults.purchasePrice);
             const vQty = toInt(v.quantity ?? v.stock_quantity, defaults.quantity);
 
             await connection.query(
-                `INSERT INTO seller_product_variants (seller_product_id, product_id, title, color, size, sku, price, mrp, purchase_price, stock_quantity, variant_image_url, is_active) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-                [offerId, productId || null, vTitle, v.color || null, v.size || null, v.sku || null, vPrice, vMrp, vPurchasePrice, vQty, vImg, vActive]
+                `INSERT INTO seller_product_variants (seller_product_id, product_id, title, color, size, sku, price, mrp, purchase_price, stock_quantity, variant_image_url, variant_image_urls, is_active) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+                [offerId, productId || null, vTitle, v.color || null, v.size || null, v.sku || null, vPrice, vMrp, vPurchasePrice, vQty, vImg, JSON.stringify(vImgs), vActive]
             ).catch((err) => console.error('[Variant Insert Warning]:', err.message));
             insertedCount++;
         }
