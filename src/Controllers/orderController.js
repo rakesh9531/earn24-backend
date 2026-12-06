@@ -8,6 +8,7 @@ const notificationService = require('../utils/notificationService.js');
 const commissionService = require('../Services/commissionService');
 const distributionService = require('../Services/distributionService');
 const invoiceService = require('../Services/invoiceService');
+const { computeUnitBv, resolveEffectivePurchasePrice } = require('../utils/bvCalculator');
 
 // Helper function to generate a unique order number
 const generateOrderNumber = () => {
@@ -57,6 +58,7 @@ exports.createOrder = async (req, res) => {
                 IFNULL(sp.is_cod_available, 1) as is_cod_available,
                 spv.id as variant_id, spv.title as variant_title, spv.color as variant_color,
                 spv.size as variant_size, spv.sku as variant_sku, spv.price as variant_price,
+                spv.purchase_price as variant_purchase_price,
                 spv.variant_image_url as variant_image_url
             FROM cart_items ci
             JOIN seller_products sp ON ci.seller_product_id = sp.id
@@ -103,15 +105,13 @@ exports.createOrder = async (req, res) => {
             }
         }
 
-        const computeItemBv = (item, price) => {
-            if (parseFloat(item.admin_margin_percent || 0) > 0) {
-                return Math.max(0, (price * (parseFloat(item.admin_margin_percent) / 100)) * (bvGenerationPct / 100));
-            }
-            const grossProfit = price - (parseFloat(item.purchase_price) || 0);
-            const gstAmount = (price * (parseFloat(item.gst_percentage) || 0)) / 100;
-            const netProfit = grossProfit - gstAmount;
-            return Math.max(0, (netProfit > 0) ? netProfit * (bvGenerationPct / 100) : 0);
-        };
+        const computeOrderLineBv = (item, price) => computeUnitBv({
+            price,
+            purchasePrice: resolveEffectivePurchasePrice(item.variant_purchase_price, item.purchase_price),
+            gstPercent: item.gst_percentage,
+            adminMarginPercent: item.admin_margin_percent,
+            bvGenerationPct,
+        });
 
         // 4. Calculate Totals (Subtotal & BV)
         let calculatedTotalBv = 0;
@@ -120,7 +120,7 @@ exports.createOrder = async (req, res) => {
             const effectivePrice = item.variant_price ? parseFloat(item.variant_price) : parseFloat(item.selling_price);
             if (item.quantity > item.stock_available) throw new Error(`Insufficient stock for ${item.product_name}`);
 
-            const bvEarnedPerUnit = computeItemBv(item, effectivePrice);
+            const bvEarnedPerUnit = computeOrderLineBv(item, effectivePrice);
 
             calculatedTotalBv += bvEarnedPerUnit * item.quantity;
             finalSubtotal += (effectivePrice * item.quantity);
@@ -162,7 +162,8 @@ exports.createOrder = async (req, res) => {
             if (item.variant_image_url) snapshot['Variant Image'] = item.variant_image_url;
 
             // B. Calculate Profit on this specific line
-            const bvEarnedPerUnit = computeItemBv(item, effectivePrice);
+            const effectivePurchasePrice = resolveEffectivePurchasePrice(item.variant_purchase_price, item.purchase_price);
+            const bvEarnedPerUnit = computeOrderLineBv(item, effectivePrice);
 
             // C. Insert Order Item (Including Snapshot)
             const orderItemSql = `
@@ -174,7 +175,7 @@ exports.createOrder = async (req, res) => {
             await connection.query(orderItemSql, [
                 orderId, item.product_id, item.seller_product_id, effectiveName,
                 JSON.stringify(snapshot),
-                item.quantity, effectivePrice, item.purchase_price, item.gst_percentage || 0.00, effectivePrice * item.quantity,
+                item.quantity, effectivePrice, effectivePurchasePrice, item.gst_percentage || 0.00, effectivePrice * item.quantity,
                 bvEarnedPerUnit, bvEarnedPerUnit * item.quantity
             ]);
 
@@ -1461,7 +1462,7 @@ exports.initiatePayUPayment = async (req, res) => {
                 ci.id as cart_item_id, ci.quantity, ci.seller_product_variant_id,
                 sp.id as seller_product_id, p.id as product_id, p.name as product_name,
                 sp.selling_price, sp.purchase_price, sp.admin_margin_percent, h.gst_percentage, sp.quantity as stock_available,
-                spv.id as variant_id, spv.title as variant_title, spv.price as variant_price
+                spv.id as variant_id, spv.title as variant_title, spv.price as variant_price, spv.purchase_price as variant_purchase_price
             FROM cart_items ci
             JOIN seller_products sp ON ci.seller_product_id = sp.id
             JOIN products p ON sp.product_id = p.id
@@ -1509,19 +1510,14 @@ exports.initiatePayUPayment = async (req, res) => {
                 totalGstAmount += ((itemPrice * itemQty) * gstPercent) / 100;
             }
 
-            const adminMargin = parseFloat(item.admin_margin_percent || 0);
-            const purchasePrice = parseFloat(item.purchase_price || 0);
-            let itemProfit = 0;
-            if (adminMargin > 0) {
-                itemProfit = (itemPrice * adminMargin) / 100;
-            } else {
-                const grossProfit = itemPrice - purchasePrice;
-                const gstAmt = (itemPrice * gstPercent) / 100;
-                itemProfit = grossProfit - gstAmt;
-            }
-            if (itemProfit > 0) {
-                totalBvEarned += (itemProfit * (bvGenerationPct / 100)) * itemQty;
-            }
+            const bvEarnedPerUnit = computeUnitBv({
+                price: itemPrice,
+                purchasePrice: resolveEffectivePurchasePrice(item.variant_purchase_price, item.purchase_price),
+                gstPercent: item.gst_percentage,
+                adminMarginPercent: item.admin_margin_percent,
+                bvGenerationPct,
+            });
+            totalBvEarned += bvEarnedPerUnit * itemQty;
         }
 
         const deliveryFee = totalBvEarned >= bvThreshold ? specialFee : standardFee;
@@ -1569,18 +1565,15 @@ exports.initiatePayUPayment = async (req, res) => {
             const effectivePrice = parseFloat(item.variant_id ? item.variant_price : item.selling_price);
             const effectiveName = item.variant_id ? `${item.product_name} (${item.variant_title})` : item.product_name;
 
-            const adminMargin = parseFloat(item.admin_margin_percent || 0);
-            const purchasePrice = parseFloat(item.purchase_price || 0);
+            const purchasePrice = resolveEffectivePurchasePrice(item.variant_purchase_price, item.purchase_price);
             const gstPercent = parseFloat(item.gst_percentage || 0);
-            let itemProfit = 0;
-            if (adminMargin > 0) {
-                itemProfit = (effectivePrice * adminMargin) / 100;
-            } else {
-                const grossProfit = effectivePrice - purchasePrice;
-                const gstAmt = (effectivePrice * gstPercent) / 100;
-                itemProfit = grossProfit - gstAmt;
-            }
-            const bvEarnedPerUnit = itemProfit > 0 ? (itemProfit * (bvGenerationPct / 100)) : 0;
+            const bvEarnedPerUnit = computeUnitBv({
+                price: effectivePrice,
+                purchasePrice,
+                gstPercent,
+                adminMarginPercent: item.admin_margin_percent,
+                bvGenerationPct,
+            });
 
             sessionItems.push({
                 product_id: item.product_id,

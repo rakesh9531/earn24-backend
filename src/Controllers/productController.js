@@ -165,6 +165,7 @@ const Product = require("../Models/productModel");
 const slugify = require("../utils/slugify");
 const path = require("path");
 const fs = require("fs");
+const { attachVariantBv, buildVariantBvSqlExpr } = require("../utils/bvCalculator");
 
 const safeJsonParse = (input, fallback = []) => {
   if (!input) return fallback;
@@ -1935,8 +1936,8 @@ exports.searchProducts = async (req, res) => {
                     WHERE pa.product_id = p.id
                 ) as attributes,
                 (
-                    SELECT CONCAT('[', GROUP_CONCAT(JSON_OBJECT('id', spv.id, 'title', spv.title, 'color', spv.color, 'size', spv.size, 'sku', spv.sku, 'price', spv.price, 'mrp', spv.mrp, 'stock_quantity', spv.stock_quantity, 'variant_image_url', spv.variant_image_url, 'variant_image_urls', spv.variant_image_urls)), ']')
-                    FROM seller_product_variants spv WHERE spv.seller_product_id = sp.id
+                    SELECT CONCAT('[', GROUP_CONCAT(JSON_OBJECT('id', spv.id, 'title', spv.title, 'color', spv.color, 'size', spv.size, 'sku', spv.sku, 'price', spv.price, 'mrp', spv.mrp, 'bv_earned', ${buildVariantBvSqlExpr(bvGenerationPct)}, 'stock_quantity', spv.stock_quantity, 'variant_image_url', spv.variant_image_url, 'variant_image_urls', spv.variant_image_urls)), ']')
+                    FROM seller_product_variants spv WHERE spv.seller_product_id = sp.id AND (spv.is_active = TRUE OR spv.is_active IS NULL)
                 ) as variants
             ${baseSelectAndJoins} ${whereString} ${orderByClause} LIMIT ? OFFSET ?
         `;
@@ -2178,6 +2179,9 @@ exports.getProductForUser = async (req, res) => {
                 ) as merchant_business_name,
                 s.sellerable_type,
                 sp.id as seller_product_id,
+                sp.purchase_price as _internal_purchase_price,
+                sp.admin_margin_percent as _internal_admin_margin_percent,
+                IFNULL(h.gst_percentage, 0) as _internal_gst_percentage,
                 GREATEST(0, IF(IFNULL(sp.admin_margin_percent, 0) > 0, (sp.selling_price * (sp.admin_margin_percent / 100)) * (${bvGenerationPct} / 100), ((sp.selling_price - IFNULL(sp.purchase_price, 0)) - ((sp.selling_price * IFNULL(h.gst_percentage, 0)) / 100)) * (${bvGenerationPct} / 100))) as bv_earned,
                 (
                     SELECT CONCAT('[', GROUP_CONCAT(JSON_OBJECT('attribute_name', attr.name, 'value', av.value)), ']') 
@@ -2260,7 +2264,7 @@ exports.getProductForUser = async (req, res) => {
 
     // Fetch active in-stock variants directly (avoids GROUP_CONCAT truncation and cross-offer stale variants)
     let [variantRows] = await db.query(
-      `SELECT id, title, color, size, sku, price, mrp, stock_quantity, variant_image_url, variant_image_urls
+      `SELECT id, title, color, size, sku, price, mrp, purchase_price, stock_quantity, variant_image_url, variant_image_urls
        FROM seller_product_variants
        WHERE seller_product_id = ?
          AND (is_active = 1 OR is_active = TRUE OR is_active IS NULL)
@@ -2272,7 +2276,7 @@ exports.getProductForUser = async (req, res) => {
 
     if ((!variantRows || variantRows.length === 0) && product.has_variants) {
       const [legacyRows] = await db.query(
-        `SELECT id, title, color, size, sku, price, mrp, stock_quantity, variant_image_url, variant_image_urls
+        `SELECT id, title, color, size, sku, price, mrp, purchase_price, stock_quantity, variant_image_url, variant_image_urls
          FROM seller_product_variants
          WHERE product_id = ? AND seller_product_id IS NULL
            AND (is_active = 1 OR is_active = TRUE OR is_active IS NULL)
@@ -2284,10 +2288,23 @@ exports.getProductForUser = async (req, res) => {
       variantRows = legacyRows || [];
     }
 
-    product.variants = (variantRows || []).map((v) => ({
+    const parsedVariants = (variantRows || []).map((v) => ({
       ...v,
       variant_image_urls: safeJsonParse(v.variant_image_urls, []),
     }));
+    product.variants = attachVariantBv(
+      parsedVariants,
+      {
+        selling_price: product.selling_price,
+        purchase_price: product._internal_purchase_price,
+        gst_percentage: product._internal_gst_percentage,
+        admin_margin_percent: product._internal_admin_margin_percent,
+      },
+      bvGenerationPct
+    );
+    delete product._internal_purchase_price;
+    delete product._internal_admin_margin_percent;
+    delete product._internal_gst_percentage;
     product.has_variants = Boolean(product.variants.length > 0);
 
     console.log(`[getProductForUser DEBUG SUCCESS] fetched product_id=${product.product_id}, offer_id=${product.offer_id}, warranty_type=${product.warranty_type}, warranty_months=${product.warranty_months}, warranty_period=${product.warranty_period}, warranty_covered=${product.warranty_covered_by}, has_return=${product.has_return_policy}, is_replacement=${product.is_replacement_available}`);
@@ -2424,7 +2441,7 @@ exports.getProductsByCategory = async (req, res) => {
 
     const variantsSubquery = `
       (
-        SELECT CONCAT('[', GROUP_CONCAT(JSON_OBJECT('id', spv.id, 'title', spv.title, 'color', spv.color, 'size', spv.size, 'sku', spv.sku, 'price', spv.price, 'mrp', spv.mrp, 'stock_quantity', spv.stock_quantity, 'variant_image_url', spv.variant_image_url, 'variant_image_urls', spv.variant_image_urls)), ']')
+        SELECT CONCAT('[', GROUP_CONCAT(JSON_OBJECT('id', spv.id, 'title', spv.title, 'color', spv.color, 'size', spv.size, 'sku', spv.sku, 'price', spv.price, 'mrp', spv.mrp, 'bv_earned', ${buildVariantBvSqlExpr(bvGenerationPct)}, 'stock_quantity', spv.stock_quantity, 'variant_image_url', spv.variant_image_url, 'variant_image_urls', spv.variant_image_urls)), ']')
         FROM seller_product_variants spv WHERE spv.seller_product_id = sp.id AND (spv.is_active = TRUE OR spv.is_active IS NULL)
       ) as variants
     `;
@@ -2638,7 +2655,7 @@ exports.getProductsBySubcategory = async (req, res) => {
 
     const variantsSubquery = `
       (
-        SELECT CONCAT('[', GROUP_CONCAT(JSON_OBJECT('id', spv.id, 'title', spv.title, 'color', spv.color, 'size', spv.size, 'sku', spv.sku, 'price', spv.price, 'mrp', spv.mrp, 'stock_quantity', spv.stock_quantity, 'variant_image_url', spv.variant_image_url, 'variant_image_urls', spv.variant_image_urls)), ']')
+        SELECT CONCAT('[', GROUP_CONCAT(JSON_OBJECT('id', spv.id, 'title', spv.title, 'color', spv.color, 'size', spv.size, 'sku', spv.sku, 'price', spv.price, 'mrp', spv.mrp, 'bv_earned', ${buildVariantBvSqlExpr(bvGenerationPct)}, 'stock_quantity', spv.stock_quantity, 'variant_image_url', spv.variant_image_url, 'variant_image_urls', spv.variant_image_urls)), ']')
         FROM seller_product_variants spv WHERE spv.seller_product_id = sp.id AND (spv.is_active = TRUE OR spv.is_active IS NULL)
       ) as variants
     `;

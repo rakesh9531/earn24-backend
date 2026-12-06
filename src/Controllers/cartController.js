@@ -66,11 +66,11 @@ exports.getCart = async (req, res) => {
                 b.name as brand_name,
                 COALESCE(spv.price, sp.selling_price) as selling_price,
                 COALESCE(spv.mrp, sp.mrp) as mrp,
-                sp.minimum_order_quantity, sp.purchase_price, h.gst_percentage,
+                sp.minimum_order_quantity, COALESCE(NULLIF(spv.purchase_price, 0), sp.purchase_price) as purchase_price, h.gst_percentage,
                 IFNULL(sp.is_cod_available, 1) as is_cod_available,
                 s.display_name as seller_name,
                 spv.title as variant_title, spv.color as variant_color, spv.size as variant_size, spv.sku as variant_sku,
-                GREATEST(0, IF(IFNULL(sp.admin_margin_percent, 0) > 0, (COALESCE(spv.price, sp.selling_price) * (sp.admin_margin_percent / 100)) * (? / 100), ((COALESCE(spv.price, sp.selling_price) - IFNULL(sp.purchase_price, 0)) - ((COALESCE(spv.price, sp.selling_price) * IFNULL(h.gst_percentage, 0)) / 100)) * (? / 100))) as bv_earned,
+                GREATEST(0, IF(IFNULL(sp.admin_margin_percent, 0) > 0, (COALESCE(spv.price, sp.selling_price) * (sp.admin_margin_percent / 100)) * (? / 100), ((COALESCE(spv.price, sp.selling_price) - COALESCE(NULLIF(spv.purchase_price, 0), IFNULL(sp.purchase_price, 0))) - ((COALESCE(spv.price, sp.selling_price) * IFNULL(h.gst_percentage, 0)) / 100)) * (? / 100))) as bv_earned,
                 (
                     ? = '' 
                     OR p.is_universal_pincode = 1
