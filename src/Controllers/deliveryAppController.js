@@ -1,4 +1,5 @@
 const db = require('../../db');
+const crypto = require('crypto');
 const bcrypt = require('bcrypt');
 const jwt = require('jsonwebtoken');
 const smsService = require('../utils/smsHelper'); // Import the SMS utility
@@ -441,10 +442,14 @@ exports.startDelivery = async (req, res) => {
     } catch (e) { res.status(500).json({ status: false, message: e.message }); }
 };
 
-// 2. NEW: Trigger OTP only when agent reaches customer
+// 2. NEW: Trigger dynamic random 6-digit OTP when agent reaches customer
 exports.sendDeliveryOTP = async (req, res) => {
     const { orderId } = req.body;
-    const otp = "123456"; 
+    if (!orderId) {
+        return res.status(400).json({ status: false, message: "Order ID is required." });
+    }
+    const otp = crypto.randomInt(100000, 1000000).toString();
+    const isMockSms = (process.env.SMS_PROVIDER || 'MOCK').toUpperCase() === 'MOCK';
     try {
         const [check] = await db.query("SELECT order_status, cancellation_reason, cancelled_by FROM orders WHERE id = ?", [orderId]);
         if (check[0] && check[0].order_status === 'CANCELLED') {
@@ -458,11 +463,21 @@ exports.sendDeliveryOTP = async (req, res) => {
         const [order] = await db.query(
             "SELECT u.mobile_number FROM orders o JOIN users u ON o.user_id = u.id WHERE o.id = ?", [orderId]
         );
+        if (!order.length || !order[0].mobile_number) {
+            return res.status(404).json({ status: false, message: "Customer mobile number not found for this order." });
+        }
         
         await db.query("UPDATE orders SET delivery_otp = ? WHERE id = ?", [otp, orderId]);
         const smsSent = await smsService.sendSms(order[0].mobile_number, otp);
+        if (!smsSent) {
+            return res.status(502).json({ status: false, message: "Failed to deliver OTP SMS to customer." });
+        }
         
-        res.json({ status: true, message: "OTP sent to customer.", debug_otp: otp });
+        res.json({
+            status: true,
+            message: "OTP sent to customer.",
+            ...(isMockSms ? { debug_otp: otp } : {})
+        });
     } catch (e) { res.status(500).json({ status: false, message: "Failed to send OTP." }); }
 };
 
@@ -1008,8 +1023,10 @@ exports.verifyOTP = async (req, res) => {
         }
 
         const [order] = await db.query("SELECT delivery_otp FROM orders WHERE id = ?", [orderId]);
-        
-        if (!order[0] || order[0].delivery_otp !== otp) {
+        const storedOtp = order[0] && order[0].delivery_otp ? order[0].delivery_otp.toString().trim() : '';
+        const enteredOtp = otp ? otp.toString().trim() : '';
+
+        if (!storedOtp || !enteredOtp || storedOtp !== enteredOtp) {
             return res.status(400).json({ status: false, message: "Invalid OTP code." });
         }
 
@@ -1542,8 +1559,6 @@ exports.getProfile = async (req, res) => {
 // ═════════════════════════════════════════════════════════════
 // 12. PAYU LIVE DOORSTEP PAYMENT INTEGRATION
 // ═════════════════════════════════════════════════════════════
-
-const crypto = require('crypto');
 
 const getPayUCredentials = async () => {
     try {

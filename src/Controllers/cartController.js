@@ -1,4 +1,5 @@
 const db = require('../../db');
+const { computeUnitBv, resolveEffectivePurchasePrice } = require('../utils/bvCalculator');
 
 // --- AUTOMATIC SCHEMA MIGRATION: REMOVE RESTRICTIVE UNIQUE INDEX ON CART ITEMS ---
 (async () => {
@@ -319,19 +320,44 @@ exports.validateCartForCheckout = async (req, res) => {
             return res.status(200).json({ status: true, data: [] });
         }
 
-        const offerIds = items.map(item => item.offer_id);
+        const offerIds = items.map(item => item.offer_id).filter(Boolean);
+        const variantIds = items.map(item => item.seller_product_variant_id).filter(Boolean);
+
+        const [settingsRows] = await db.query(
+            "SELECT setting_value FROM app_settings WHERE setting_key = 'bv_generation_pct_of_profit'"
+        );
+        const bvGenerationPct = settingsRows[0] ? parseFloat(settingsRows[0].setting_value) : 80.0;
+
         const [rows] = await db.query(
             `SELECT 
                 sp.id as offer_id,
+                sp.selling_price,
+                sp.mrp,
+                sp.purchase_price,
+                sp.admin_margin_percent,
+                h.gst_percentage,
                 p.is_universal_pincode,
                 IFNULL(sp.is_cod_available, 1) as is_cod_available,
                 (SELECT COUNT(*) FROM seller_product_pincodes spp_c WHERE spp_c.seller_product_id = sp.id AND spp_c.pincode != 'ALL') as restriction_count,
                 EXISTS(SELECT 1 FROM seller_product_pincodes spp WHERE spp.seller_product_id = sp.id AND (spp.pincode = ? OR spp.pincode = 'ALL')) as is_matched
             FROM seller_products sp
             JOIN products p ON sp.product_id = p.id
+            LEFT JOIN hsn_codes h ON p.hsn_code_id = h.id
             WHERE sp.id IN (?)`,
             [pincode, offerIds]
         );
+
+        let variantMap = {};
+        if (variantIds.length > 0) {
+            const [variantRows] = await db.query(
+                "SELECT id, price, mrp, purchase_price FROM seller_product_variants WHERE id IN (?)",
+                [variantIds]
+            );
+            variantMap = variantRows.reduce((acc, v) => {
+                acc[v.id] = v;
+                return acc;
+            }, {});
+        }
 
         const infoMap = rows.reduce((acc, row) => {
             acc[row.offer_id] = row;
@@ -340,8 +366,13 @@ exports.validateCartForCheckout = async (req, res) => {
 
         const validatedItems = items.map(item => {
             const info = infoMap[item.offer_id];
+            const variantInfo = item.seller_product_variant_id ? variantMap[item.seller_product_variant_id] : null;
             let isAvailable = true;
             let isCodAvailable = true;
+            let liveSellingPrice = item.selling_price;
+            let liveMrp = item.mrp;
+            let liveBvEarned = item.bv_earned;
+
             if (info) {
                 if (info.is_universal_pincode === 1 || info.restriction_count === 0) {
                     isAvailable = true;
@@ -349,9 +380,26 @@ exports.validateCartForCheckout = async (req, res) => {
                     isAvailable = info.is_matched === 1;
                 }
                 isCodAvailable = Number(info.is_cod_available) !== 0;
+
+                liveSellingPrice = variantInfo && variantInfo.price ? variantInfo.price : info.selling_price;
+                liveMrp = variantInfo && variantInfo.mrp ? variantInfo.mrp : info.mrp;
+                const effectivePurchasePrice = resolveEffectivePurchasePrice(
+                    variantInfo ? variantInfo.purchase_price : 0,
+                    info.purchase_price
+                );
+                liveBvEarned = computeUnitBv({
+                    price: liveSellingPrice,
+                    purchasePrice: effectivePurchasePrice,
+                    gstPercent: info.gst_percentage,
+                    adminMarginPercent: info.admin_margin_percent,
+                    bvGenerationPct,
+                }).toFixed(2);
             }
             return {
-                ...item, 
+                ...item,
+                selling_price: liveSellingPrice,
+                mrp: liveMrp,
+                bv_earned: liveBvEarned,
                 is_available: isAvailable,
                 is_cod_available: isCodAvailable
             };
