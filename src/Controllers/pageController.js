@@ -1,6 +1,32 @@
 const db = require('../../db');
 
 /**
+ * Normalize Quill-generated HTML so empty spacer blocks (<p><br></p>,
+ * <p class="ql-align-justify"><br></p>, <h3><br></h3>, <div><br></div>)
+ * and split adjacent lists do not create excessive blank vertical gaps in the apps.
+ */
+function cleanPageHtml(rawHtml) {
+    if (typeof rawHtml !== 'string' || !rawHtml) return rawHtml;
+
+    let cleaned = rawHtml;
+    // Remove empty block tags (with optional attributes like class="ql-align-justify")
+    // containing only whitespace, &nbsp;/&#160;, <br>, or empty inline wrappers.
+    const emptyBlockRegex = /<(p|div|h[1-6])(?:\s[^>]*)?>(?:\s|&nbsp;|&#160;|<br\s*\/?>|<\/?(?:span|strong|em|b|i|u)(?:\s[^>]*)?>)*<\/\1>/gi;
+    let previous;
+    do {
+        previous = cleaned;
+        cleaned = cleaned.replace(emptyBlockRegex, '');
+    } while (cleaned !== previous);
+
+    // Collapse multiple consecutive <br> tags into a single break
+    cleaned = cleaned.replace(/(<br\s*\/?>\s*){2,}/gi, '<br/>');
+    // Merge adjacent lists that were split only by stripped spacer paragraphs
+    cleaned = cleaned.replace(/<\/(ul|ol)>\s*<\1>/gi, '');
+
+    return cleaned.trim();
+}
+
+/**
  * PUBLIC API: Get page content
  * Used by Mobile App and Delivery Web
  */
@@ -25,7 +51,12 @@ exports.getPageContent = async (req, res) => {
             return res.status(404).json({ status: false, message: "Page not available for this application." });
         }
 
-        res.status(200).json({ status: true, data: rows[0] });
+        const page = {
+            ...rows[0],
+            content: cleanPageHtml(rows[0].content),
+        };
+
+        res.status(200).json({ status: true, data: page });
     } catch (e) {
         res.status(500).json({ status: false, message: e.message });
     }
@@ -95,7 +126,7 @@ exports.updatePageContent = async (req, res) => {
 
     if (content !== undefined) {
         fieldsToUpdate.push("content = ?");
-        queryValues.push(content);
+        queryValues.push(cleanPageHtml(content));
     }
 
     if (target_app !== undefined) {
