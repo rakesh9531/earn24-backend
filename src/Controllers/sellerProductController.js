@@ -609,8 +609,9 @@ const db = require('../../db');
 const SellerProduct = require('../Models/sellerProductModel');
 const path = require('path');
 const fs = require('fs');
-const { buildVariantBvSqlExpr } = require('../utils/bvCalculator');
+const { attachVariantBv, buildVariantBvSqlExpr } = require('../utils/bvCalculator');
 const { extractRelatedKeywords, rankRelatedCandidates } = require('../utils/relatedProductsHelper');
+const { getOrBuildHomeCache, invalidateHomeCache } = require('../utils/homeCache');
 
 const ensureSellerProductColumns = async (targetDb = db) => {
     try {
@@ -812,6 +813,7 @@ exports.addSellerOffer = async (req, res) => {
         }
 
         await connection.commit();
+        invalidateHomeCache();
         res.status(201).json({ status: true, message: "Product offer added successfully.", offerId: newOfferId });
 
     } catch (error) {
@@ -1098,6 +1100,7 @@ exports.updateSellerOffer = async (req, res) => {
         }
 
         await connection.commit();
+        invalidateHomeCache();
         res.status(200).json({ status: true, message: "Inventory offer updated successfully." });
 
     } catch (error) {
@@ -1121,6 +1124,7 @@ exports.toggleOfferStatus = async (req, res) => {
         if (result.affectedRows === 0) {
             return res.status(404).json({ status: false, message: "Inventory offer not found." });
         }
+        invalidateHomeCache();
         res.status(200).json({ status: true, message: `Offer status updated to ${is_active ? 'Active' : 'Inactive'}.` });
     } catch (error) {
         res.status(500).json({ status: false, message: "An error occurred." });
@@ -1139,6 +1143,7 @@ exports.toggleVariantStatus = async (req, res) => {
         if (result.affectedRows === 0) {
             return res.status(404).json({ status: false, message: "Variant not found." });
         }
+        invalidateHomeCache();
         res.status(200).json({ status: true, message: `Variant status updated to ${is_active ? 'Live' : 'Unlive'}.` });
     } catch (error) {
         console.error("toggleVariantStatus error:", error);
@@ -1146,371 +1151,289 @@ exports.toggleVariantStatus = async (req, res) => {
     }
 };
 
+const HOME_SELLER_NAME_SQL = `
+    COALESCE(
+        NULLIF(m.business_name, ''),
+        NULLIF(m.owner_name, ''),
+        CASE WHEN s.display_name != 'Merchant' THEN NULLIF(s.display_name, '') ELSE NULL END,
+        'Earn24 Official'
+    )
+`;
+
+const HOME_BV_SQL = `
+    GREATEST(
+        0,
+        IF(
+            IFNULL(sp.admin_margin_percent, 0) > 0,
+            (sp.selling_price * (IFNULL(sp.admin_margin_percent, 10.0) / 100)) * (? / 100),
+            ((sp.selling_price / (1 + (IFNULL(h.gst_percentage, 0) / 100))) - sp.purchase_price) * (? / 100)
+        )
+    )
+`;
+
+const buildHomePincodeClause = (isPincodeProvided) => (
+    isPincodeProvided
+        ? `(
+            p.is_universal_pincode = 1
+            OR EXISTS (
+                SELECT 1 FROM seller_product_pincodes spp
+                WHERE spp.seller_product_id = sp.id AND (spp.pincode = ? OR spp.pincode = 'ALL')
+            )
+            OR NOT EXISTS (SELECT 1 FROM seller_product_pincodes spp_check WHERE spp_check.seller_product_id = sp.id)
+        )`
+        : `(
+            p.is_universal_pincode = 1
+            OR NOT EXISTS (SELECT 1 FROM seller_product_pincodes spp_check WHERE spp_check.seller_product_id = sp.id)
+        )`
+);
+
+const parsePolicyFlag = (offerFlag, subcatFlag) => {
+    const parseBool = (val) => val === 1 || val === true || val === '1' || val === 'true';
+    if (offerFlag !== null && offerFlag !== undefined) return parseBool(offerFlag);
+    if (subcatFlag !== null && subcatFlag !== undefined) return parseBool(subcatFlag);
+    return true;
+};
+
 exports.getHomeScreenData = async (req, res) => {
     const { pincode } = req.query;
     const isPincodeProvided = pincode && pincode !== 'ALL' && pincode !== 'null' && pincode !== 'undefined';
 
     try {
-        const [banners] = await db.query(`SELECT id, image_url, link_to, title FROM banners WHERE is_active = TRUE ORDER BY display_order ASC`);
-        let parentCategories = [];
-        let subCategories = [];
+        const data = await getOrBuildHomeCache(isPincodeProvided ? pincode : 'ALL', async () => {
+            const pincodeClause = buildHomePincodeClause(isPincodeProvided);
+            const pinParams = isPincodeProvided ? [pincode] : [];
 
-        if (isPincodeProvided) {
-            const [parents] = await db.query(`
-                SELECT DISTINCT pc.id, pc.name, pc.image_url 
-                FROM product_categories pc 
-                JOIN products p ON p.category_id = pc.id 
-                JOIN seller_products sp ON sp.product_id = p.id 
-                LEFT JOIN seller_product_pincodes spp ON sp.id = spp.seller_product_id 
-                WHERE pc.is_active = TRUE AND pc.is_deleted = FALSE 
-                  AND p.is_active = TRUE AND p.is_deleted = FALSE 
-                  AND sp.is_active = TRUE AND sp.selling_price > 0 
-                  AND (p.is_universal_pincode = 1 OR spp.pincode = ? OR spp.pincode = 'ALL' OR NOT EXISTS (SELECT 1 FROM seller_product_pincodes spp_check WHERE spp_check.seller_product_id = sp.id))
-                ORDER BY pc.id ASC
-            `, [pincode]);
-            parentCategories = parents;
+            const [
+                [banners],
+                [parentCategories],
+                [subCategories],
+                [settingsRows],
+            ] = await Promise.all([
+                db.query(`SELECT id, image_url, link_to, title FROM banners WHERE is_active = TRUE ORDER BY display_order ASC`),
+                db.query(`
+                    SELECT DISTINCT pc.id, pc.name, pc.image_url
+                    FROM product_categories pc
+                    JOIN products p ON p.category_id = pc.id
+                    JOIN seller_products sp ON sp.product_id = p.id
+                    WHERE pc.is_active = TRUE AND pc.is_deleted = FALSE
+                      AND p.is_active = TRUE AND p.is_deleted = FALSE
+                      AND sp.is_active = TRUE AND sp.selling_price > 0
+                      AND ${pincodeClause}
+                    ORDER BY pc.id ASC
+                `, pinParams),
+                db.query(`
+                    SELECT DISTINCT psc.id, psc.category_id, psc.name, psc.image_url
+                    FROM product_subcategories psc
+                    JOIN products p ON p.subcategory_id = psc.id
+                    JOIN seller_products sp ON sp.product_id = p.id
+                    WHERE psc.is_active = TRUE AND psc.is_deleted = FALSE
+                      AND p.is_active = TRUE AND p.is_deleted = FALSE
+                      AND sp.is_active = TRUE AND sp.selling_price > 0
+                      AND ${pincodeClause}
+                    ORDER BY psc.name ASC
+                `, pinParams),
+                db.query("SELECT setting_key, setting_value FROM app_settings WHERE setting_key = 'bv_generation_pct_of_profit'"),
+            ]);
 
-            const [subs] = await db.query(`
-                SELECT DISTINCT psc.id, psc.category_id, psc.name, psc.image_url 
-                FROM product_subcategories psc 
-                JOIN products p ON p.subcategory_id = psc.id 
-                JOIN seller_products sp ON sp.product_id = p.id 
-                LEFT JOIN seller_product_pincodes spp ON sp.id = spp.seller_product_id 
-                WHERE psc.is_active = TRUE AND psc.is_deleted = FALSE 
-                  AND p.is_active = TRUE AND p.is_deleted = FALSE 
-                  AND sp.is_active = TRUE AND sp.selling_price > 0 
-                  AND (p.is_universal_pincode = 1 OR spp.pincode = ? OR spp.pincode = 'ALL' OR NOT EXISTS (SELECT 1 FROM seller_product_pincodes spp_check WHERE spp_check.seller_product_id = sp.id))
-                ORDER BY psc.name ASC
-            `, [pincode]);
-            subCategories = subs;
-        } else {
-            const [parents] = await db.query(`
-                SELECT DISTINCT pc.id, pc.name, pc.image_url 
-                FROM product_categories pc 
-                JOIN products p ON p.category_id = pc.id 
-                JOIN seller_products sp ON sp.product_id = p.id 
-                WHERE pc.is_active = TRUE AND pc.is_deleted = FALSE 
-                  AND p.is_active = TRUE AND p.is_deleted = FALSE 
-                  AND sp.is_active = TRUE AND sp.selling_price > 0 
-                  AND (p.is_universal_pincode = 1 OR NOT EXISTS (SELECT 1 FROM seller_product_pincodes spp_check WHERE spp_check.seller_product_id = sp.id))
-                ORDER BY pc.id ASC
-            `);
-            parentCategories = parents;
+            const categoryTree = parentCategories.map(parent => ({
+                id: parent.id,
+                name: parent.name,
+                image_url: parent.image_url,
+                subCategories: subCategories.filter(sub => sub.category_id === parent.id),
+            }));
 
-            const [subs] = await db.query(`
-                SELECT DISTINCT psc.id, psc.category_id, psc.name, psc.image_url 
-                FROM product_subcategories psc 
-                JOIN products p ON p.subcategory_id = psc.id 
-                JOIN seller_products sp ON sp.product_id = p.id 
-                WHERE psc.is_active = TRUE AND psc.is_deleted = FALSE 
-                  AND p.is_active = TRUE AND p.is_deleted = FALSE 
-                  AND sp.is_active = TRUE AND sp.selling_price > 0 
-                  AND (p.is_universal_pincode = 1 OR NOT EXISTS (SELECT 1 FROM seller_product_pincodes spp_check WHERE spp_check.seller_product_id = sp.id))
-                ORDER BY psc.name ASC
-            `);
-            subCategories = subs;
-        }
-        
-        const categoryTree = parentCategories.map(parent => ({
-            id: parent.id, name: parent.name, image_url: parent.image_url,
-            subCategories: subCategories.filter(sub => sub.category_id === parent.id)
-        }));
+            const bvGenerationPct = settingsRows[0] ? parseFloat(settingsRows[0].setting_value) : 80.0;
 
-        const [settingsRows] = await db.query("SELECT setting_key, setting_value FROM app_settings WHERE setting_key = 'bv_generation_pct_of_profit'");
-        const bvGenerationPct = settingsRows[0] ? parseFloat(settingsRows[0].setting_value) : 80.0;
+            const baseProductSelect = `
+                p.id as product_id, p.name, p.main_image_url, p.category_id, p.subcategory_id,
+                sp.id as offer_id, b.name as brand_name, sp.selling_price, sp.mrp,
+                sp.purchase_price, sp.admin_margin_percent, IFNULL(h.gst_percentage, 0) as gst_percentage,
+                sp.minimum_order_quantity,
+                sp.warranty_type, sp.warranty_months, sp.warranty_covered_by, sp.warranty_period,
+                sp.has_return_policy, sp.return_window_days, sp.is_replacement_available, sp.replacement_window_days,
+                IFNULL(sp.is_cod_available, 1) as is_cod_available,
+                ${HOME_SELLER_NAME_SQL} as seller_name,
+                ${HOME_SELLER_NAME_SQL} as merchant_business_name,
+                ${HOME_BV_SQL} as bv_earned
+            `;
 
-        const productPromises = categoryTree.map(category => {
-            if (isPincodeProvided) {
-                return db.query(`
-                    SELECT 
-                        p.id as product_id, p.name, p.description, p.main_image_url, p.gallery_image_urls,
-                        sp.id as offer_id, b.name as brand_name, sp.selling_price, sp.mrp,
-                        sp.purchase_price, sp.minimum_order_quantity,
-                        sp.warranty_type, sp.warranty_months, sp.warranty_covered_by, sp.warranty_period,
-                        sp.has_return_policy, sp.return_window_days, sp.is_replacement_available, sp.replacement_window_days,
-                        COALESCE(
-                            NULLIF(m.business_name, ''),
-                            NULLIF(m.owner_name, ''),
-                            CASE WHEN s.display_name != 'Merchant' THEN NULLIF(s.display_name, '') ELSE NULL END,
-                            'Earn24 Official'
-                        ) as seller_name,
-                        COALESCE(
-                            NULLIF(m.business_name, ''),
-                            NULLIF(m.owner_name, ''),
-                            CASE WHEN s.display_name != 'Merchant' THEN NULLIF(s.display_name, '') ELSE NULL END,
-                            'Earn24 Official'
-                        ) as merchant_business_name,
-                        (SELECT IFNULL(ROUND(AVG(rating), 1), 0) FROM product_reviews WHERE product_id = p.id AND status = 'APPROVED') AS avg_rating,
-                        (SELECT COUNT(*) FROM product_reviews WHERE product_id = p.id AND status = 'APPROVED') AS total_reviews,
-                        GREATEST(0, IF(IFNULL(sp.admin_margin_percent, 0) > 0, (sp.selling_price * (IFNULL(sp.admin_margin_percent, 10.0) / 100)) * (? / 100), ((sp.selling_price / (1 + (IFNULL(h.gst_percentage, 0) / 100))) - sp.purchase_price) * (? / 100))) as bv_earned,
-                        (
-                            SELECT CONCAT('[', GROUP_CONCAT(JSON_OBJECT('attribute_name', attr.name, 'value', av.value)), ']') 
-                            FROM product_attributes pa
-                            JOIN attribute_values av ON pa.attribute_value_id = av.id
-                            JOIN attributes attr ON av.attribute_id = attr.id
-                            WHERE pa.product_id = p.id
-                        ) as attributes,
-                        (
-                            SELECT CONCAT('[', GROUP_CONCAT(JSON_OBJECT('id', spv.id, 'title', spv.title, 'color', spv.color, 'size', spv.size, 'sku', spv.sku, 'price', spv.price, 'mrp', spv.mrp, 'bv_earned', ${buildVariantBvSqlExpr(bvGenerationPct)}, 'purchase_price', IFNULL(spv.purchase_price, 0), 'stock_quantity', spv.stock_quantity, 'variant_image_url', spv.variant_image_url, 'variant_image_urls', spv.variant_image_urls)), ']')
-                            FROM seller_product_variants spv WHERE (spv.seller_product_id = sp.id OR spv.product_id = p.id) AND (spv.is_active = TRUE OR spv.is_active IS NULL)
-                        ) as variants
-                    FROM seller_products sp
-                    JOIN sellers s ON sp.seller_id = s.id
-                    LEFT JOIN merchants m ON (s.sellerable_type = 'Merchant' AND s.sellerable_id = m.id)
-                    LEFT JOIN seller_product_pincodes spp ON sp.id = spp.seller_product_id
-                    JOIN products p ON sp.product_id = p.id
-                    LEFT JOIN brands b ON p.brand_id = b.id
-                    LEFT JOIN hsn_codes h ON p.hsn_code_id = h.id 
-                    WHERE (
-                        p.is_universal_pincode = 1 
-                        OR spp.pincode = ? 
-                        OR spp.pincode = 'ALL'
-                        OR NOT EXISTS (SELECT 1 FROM seller_product_pincodes spp_check WHERE spp_check.seller_product_id = sp.id)
-                    ) AND p.category_id = ? AND sp.is_active = TRUE
-                    GROUP BY sp.id ORDER BY p.popularity DESC LIMIT 10
-                `, [bvGenerationPct, bvGenerationPct, pincode, category.id]);
-            } else {
-                return db.query(`
-                    SELECT 
-                        p.id as product_id, p.name, p.description, p.main_image_url, p.gallery_image_urls,
-                        sp.id as offer_id, b.name as brand_name, sp.selling_price, sp.mrp,
-                        sp.purchase_price, sp.minimum_order_quantity,
-                        sp.warranty_type, sp.warranty_months, sp.warranty_covered_by, sp.warranty_period,
-                        sp.has_return_policy, sp.return_window_days, sp.is_replacement_available, sp.replacement_window_days,
-                        COALESCE(
-                            NULLIF(m.business_name, ''),
-                            NULLIF(m.owner_name, ''),
-                            CASE WHEN s.display_name != 'Merchant' THEN NULLIF(s.display_name, '') ELSE NULL END,
-                            'Earn24 Official'
-                        ) as seller_name,
-                        COALESCE(
-                            NULLIF(m.business_name, ''),
-                            NULLIF(m.owner_name, ''),
-                            CASE WHEN s.display_name != 'Merchant' THEN NULLIF(s.display_name, '') ELSE NULL END,
-                            'Earn24 Official'
-                        ) as merchant_business_name,
-                        (SELECT IFNULL(ROUND(AVG(rating), 1), 0) FROM product_reviews WHERE product_id = p.id AND status = 'APPROVED') AS avg_rating,
-                        (SELECT COUNT(*) FROM product_reviews WHERE product_id = p.id AND status = 'APPROVED') AS total_reviews,
-                        GREATEST(0, IF(IFNULL(sp.admin_margin_percent, 0) > 0, (sp.selling_price * (IFNULL(sp.admin_margin_percent, 10.0) / 100)) * (? / 100), ((sp.selling_price / (1 + (IFNULL(h.gst_percentage, 0) / 100))) - sp.purchase_price) * (? / 100))) as bv_earned,
-                        (
-                            SELECT CONCAT('[', GROUP_CONCAT(JSON_OBJECT('attribute_name', attr.name, 'value', av.value)), ']') 
-                            FROM product_attributes pa
-                            JOIN attribute_values av ON pa.attribute_value_id = av.id
-                            JOIN attributes attr ON av.attribute_id = attr.id
-                            WHERE pa.product_id = p.id
-                        ) as attributes,
-                        (
-                            SELECT CONCAT('[', GROUP_CONCAT(JSON_OBJECT('id', spv.id, 'title', spv.title, 'color', spv.color, 'size', spv.size, 'sku', spv.sku, 'price', spv.price, 'mrp', spv.mrp, 'bv_earned', ${buildVariantBvSqlExpr(bvGenerationPct)}, 'purchase_price', IFNULL(spv.purchase_price, 0), 'stock_quantity', spv.stock_quantity, 'variant_image_url', spv.variant_image_url, 'variant_image_urls', spv.variant_image_urls)), ']')
-                            FROM seller_product_variants spv WHERE (spv.seller_product_id = sp.id OR spv.product_id = p.id) AND (spv.is_active = TRUE OR spv.is_active IS NULL)
-                        ) as variants
-                    FROM seller_products sp
-                    JOIN sellers s ON sp.seller_id = s.id
-                    LEFT JOIN merchants m ON (s.sellerable_type = 'Merchant' AND s.sellerable_id = m.id)
-                    JOIN products p ON sp.product_id = p.id
-                    LEFT JOIN brands b ON p.brand_id = b.id
-                    LEFT JOIN hsn_codes h ON p.hsn_code_id = h.id 
-                    WHERE (
-                        p.is_universal_pincode = 1 
-                        OR NOT EXISTS (SELECT 1 FROM seller_product_pincodes spp_check WHERE spp_check.seller_product_id = sp.id)
-                    ) AND p.category_id = ? AND sp.is_active = TRUE
-                    GROUP BY sp.id ORDER BY p.popularity DESC LIMIT 10
-                `, [bvGenerationPct, bvGenerationPct, category.id]);
+            const categoryQueries = categoryTree.map(category => db.query(`
+                SELECT ${baseProductSelect}
+                FROM seller_products sp
+                JOIN sellers s ON sp.seller_id = s.id
+                LEFT JOIN merchants m ON (s.sellerable_type = 'Merchant' AND s.sellerable_id = m.id)
+                JOIN products p ON sp.product_id = p.id
+                LEFT JOIN brands b ON p.brand_id = b.id
+                LEFT JOIN hsn_codes h ON p.hsn_code_id = h.id
+                WHERE ${pincodeClause}
+                  AND p.category_id = ?
+                  AND p.is_active = TRUE AND p.is_deleted = FALSE
+                  AND sp.is_active = TRUE AND sp.selling_price > 0
+                ORDER BY p.popularity DESC
+                LIMIT 10
+            `, [bvGenerationPct, bvGenerationPct, ...pinParams, category.id]));
+
+            const topBvPromise = db.query(`
+                SELECT
+                    ${baseProductSelect},
+                    psc.has_return_policy as subcat_has_return_policy,
+                    psc.return_window_days as subcat_return_window_days,
+                    psc.is_replacement_available as subcat_is_replacement_available,
+                    psc.replacement_window_days as subcat_replacement_window_days
+                FROM seller_products sp
+                JOIN sellers s ON sp.seller_id = s.id
+                LEFT JOIN merchants m ON (s.sellerable_type = 'Merchant' AND s.sellerable_id = m.id)
+                JOIN products p ON sp.product_id = p.id
+                LEFT JOIN product_subcategories psc ON p.subcategory_id = psc.id
+                LEFT JOIN brands b ON p.brand_id = b.id
+                LEFT JOIN hsn_codes h ON p.hsn_code_id = h.id
+                WHERE ${pincodeClause}
+                  AND p.is_active = TRUE AND p.is_deleted = FALSE
+                  AND sp.is_active = TRUE AND sp.selling_price > 0
+                ORDER BY bv_earned DESC, ((sp.mrp - sp.selling_price) / sp.mrp) DESC
+                LIMIT 25
+            `, [bvGenerationPct, bvGenerationPct, ...pinParams]);
+
+            const allResults = await Promise.all([...categoryQueries, topBvPromise]);
+            const topBvRows = allResults[allResults.length - 1][0] || [];
+            const categoryRowsList = allResults.slice(0, categoryTree.length).map(r => r[0] || []);
+
+            const allRows = [...topBvRows, ...categoryRowsList.flat()];
+            const uniqueProductIds = [...new Set(allRows.map(r => r.product_id).filter(Boolean))];
+            const uniqueOfferIds = [...new Set(allRows.map(r => r.offer_id).filter(Boolean))];
+
+            const reviewsMap = new Map();
+            const attributesMap = new Map();
+            const rawVariants = [];
+
+            if (uniqueProductIds.length > 0) {
+                const variantWhere = uniqueOfferIds.length > 0
+                    ? '(seller_product_id IN (?) OR product_id IN (?))'
+                    : 'product_id IN (?)';
+                const variantParams = uniqueOfferIds.length > 0
+                    ? [uniqueOfferIds, uniqueProductIds]
+                    : [uniqueProductIds];
+
+                const [[reviewRows], [attrRows], [variantRows]] = await Promise.all([
+                    db.query(`
+                        SELECT product_id, IFNULL(ROUND(AVG(rating), 1), 0) AS avg_rating, COUNT(*) AS total_reviews
+                        FROM product_reviews
+                        WHERE product_id IN (?) AND status = 'APPROVED'
+                        GROUP BY product_id
+                    `, [uniqueProductIds]),
+                    db.query(`
+                        SELECT pa.product_id, attr.name AS attribute_name, av.value
+                        FROM product_attributes pa
+                        JOIN attribute_values av ON pa.attribute_value_id = av.id
+                        JOIN attributes attr ON av.attribute_id = attr.id
+                        WHERE pa.product_id IN (?)
+                    `, [uniqueProductIds]),
+                    db.query(`
+                        SELECT id, seller_product_id, product_id, title, color, size, sku, price, mrp,
+                               IFNULL(purchase_price, 0) AS purchase_price, stock_quantity,
+                               variant_image_url, variant_image_urls
+                        FROM seller_product_variants
+                        WHERE ${variantWhere} AND (is_active = TRUE OR is_active IS NULL)
+                    `, variantParams),
+                ]);
+
+                for (const rv of reviewRows) {
+                    reviewsMap.set(rv.product_id, { avg_rating: rv.avg_rating, total_reviews: rv.total_reviews });
+                }
+                for (const at of attrRows) {
+                    if (!attributesMap.has(at.product_id)) attributesMap.set(at.product_id, []);
+                    attributesMap.get(at.product_id).push({ attribute_name: at.attribute_name, value: at.value });
+                }
+                rawVariants.push(...variantRows);
             }
-        });
 
-        const productResults = await Promise.all(productPromises);
+            const variantsByOffer = new Map();
+            const variantsByProduct = new Map();
+            for (const v of rawVariants) {
+                if (v.seller_product_id) {
+                    if (!variantsByOffer.has(v.seller_product_id)) variantsByOffer.set(v.seller_product_id, []);
+                    variantsByOffer.get(v.seller_product_id).push(v);
+                }
+                if (v.product_id) {
+                    if (!variantsByProduct.has(v.product_id)) variantsByProduct.set(v.product_id, []);
+                    variantsByProduct.get(v.product_id).push(v);
+                }
+            }
 
-        const categorizedProducts = categoryTree.map((category, index) => {
-            const rawProducts = productResults[index][0];
-            const productsParsed = rawProducts.map(p => {
-                let parsedGallery = [];
-                if (p.gallery_image_urls) {
-                    try { parsedGallery = typeof p.gallery_image_urls === 'string' ? JSON.parse(p.gallery_image_urls) : p.gallery_image_urls; } catch (e) { parsedGallery = []; }
+            const enrichRow = (row, includePolicyFlags = false) => {
+                const rev = reviewsMap.get(row.product_id) || { avg_rating: 0, total_reviews: 0 };
+                const attrs = attributesMap.get(row.product_id) || [];
+
+                const mergedVariants = [];
+                const seenVarIds = new Set();
+                for (const v of [
+                    ...(variantsByOffer.get(row.offer_id) || []),
+                    ...(variantsByProduct.get(row.product_id) || []),
+                ]) {
+                    if (!seenVarIds.has(v.id)) {
+                        seenVarIds.add(v.id);
+                        mergedVariants.push(v);
+                    }
                 }
-                let parsedAttr = [];
-                if (p.attributes) {
-                    try { parsedAttr = typeof p.attributes === 'string' ? JSON.parse(p.attributes) : p.attributes; } catch (e) { parsedAttr = []; }
-                }
-                let parsedVars = [];
-                if (p.variants) {
-                    try { parsedVars = typeof p.variants === 'string' ? JSON.parse(p.variants) : p.variants; } catch (e) { parsedVars = []; }
-                }
-                return {
-                    ...p,
-                    id: p.product_id,
-                    product_id: p.product_id,
-                    gallery_image_urls: Array.isArray(parsedGallery) ? parsedGallery : [],
-                    attributes: Array.isArray(parsedAttr) ? parsedAttr : [],
-                    variants: Array.isArray(parsedVars) ? parsedVars : []
+
+                const pricedVariants = attachVariantBv(
+                    mergedVariants,
+                    {
+                        selling_price: row.selling_price,
+                        purchase_price: row.purchase_price,
+                        gst_percentage: row.gst_percentage,
+                        admin_margin_percent: row.admin_margin_percent,
+                    },
+                    bvGenerationPct,
+                    { stripPurchasePrice: false }
+                );
+
+                const item = {
+                    ...row,
+                    id: row.product_id,
+                    product_id: row.product_id,
+                    avg_rating: rev.avg_rating,
+                    total_reviews: rev.total_reviews,
+                    attributes: attrs,
+                    variants: pricedVariants,
                 };
-            });
-            return {
+
+                if (includePolicyFlags) {
+                    const rawHasReturn = parsePolicyFlag(row.has_return_policy, row.subcat_has_return_policy);
+                    const rawHasReplacement = parsePolicyFlag(row.is_replacement_available, row.subcat_is_replacement_available);
+                    item.has_return_policy = rawHasReturn ? 1 : 0;
+                    item.return_window_days = parseInt(row.return_window_days || row.subcat_return_window_days || 7, 10);
+                    item.is_replacement_available = rawHasReplacement ? 1 : 0;
+                    item.replacement_window_days = parseInt(row.replacement_window_days || row.subcat_replacement_window_days || 7, 10);
+                    item.hasReturnPolicy = rawHasReturn;
+                    item.isReplacementAvailable = rawHasReplacement;
+                    item.warranty_type = row.warranty_type || 'no_warranty';
+                    item.warranty_months = row.warranty_months || 0;
+                    item.warranty_period = row.warranty_period || '';
+                    item.warranty_covered_by = row.warranty_covered_by || '';
+                }
+
+                return item;
+            };
+
+            const productSections = categoryTree.map((category, index) => ({
                 id: category.id,
                 title: `Best in ${category.name}`,
                 parent_category_id: category.id,
-                products: productsParsed
-            };
-        }).filter(section => section.products.length > 0);
+                products: categoryRowsList[index].map(p => enrichRow(p, false)),
+            })).filter(section => section.products.length > 0);
 
-        // --- 7. DATABASE-DRIVEN TOP BV & SUPER DEALS ACROSS WHOLE STORE ---
-        let topBvQuery = '';
-        let topBvParams = [];
-
-        if (isPincodeProvided) {
-            topBvQuery = `
-                SELECT 
-                    p.id as product_id, p.name, p.description, p.main_image_url, p.gallery_image_urls,
-                    p.category_id, p.subcategory_id,
-                    sp.id as offer_id, b.name as brand_name, sp.selling_price, sp.mrp,
-                    sp.purchase_price, sp.minimum_order_quantity,
-                    COALESCE(m.business_name, s.display_name, 'Earn24 Official') as seller_name,
-                    sp.warranty_type, sp.warranty_months, sp.warranty_covered_by, sp.warranty_period,
-                    sp.has_return_policy, sp.return_window_days, sp.is_replacement_available, sp.replacement_window_days,
-                    IFNULL(sp.is_cod_available, 1) as is_cod_available,
-                    psc.has_return_policy as subcat_has_return_policy, psc.return_window_days as subcat_return_window_days,
-                    psc.is_replacement_available as subcat_is_replacement_available, psc.replacement_window_days as subcat_replacement_window_days,
-                    (SELECT IFNULL(ROUND(AVG(rating), 1), 0) FROM product_reviews WHERE product_id = p.id AND status = 'APPROVED') AS avg_rating,
-                    (SELECT COUNT(*) FROM product_reviews WHERE product_id = p.id AND status = 'APPROVED') AS total_reviews,
-                    GREATEST(0, IF(IFNULL(sp.admin_margin_percent, 0) > 0, (sp.selling_price * (IFNULL(sp.admin_margin_percent, 10.0) / 100)) * (? / 100), ((sp.selling_price / (1 + (IFNULL(h.gst_percentage, 0) / 100))) - sp.purchase_price) * (? / 100))) as bv_earned,
-                    (
-                        SELECT CONCAT('[', GROUP_CONCAT(JSON_OBJECT('attribute_name', attr.name, 'value', av.value)), ']') 
-                        FROM product_attributes pa
-                        JOIN attribute_values av ON pa.attribute_value_id = av.id
-                        JOIN attributes attr ON av.attribute_id = attr.id
-                        WHERE pa.product_id = p.id
-                    ) as attributes,
-                    (
-                        SELECT CONCAT('[', GROUP_CONCAT(JSON_OBJECT('id', spv.id, 'title', spv.title, 'color', spv.color, 'size', spv.size, 'sku', spv.sku, 'price', spv.price, 'mrp', spv.mrp, 'bv_earned', ${buildVariantBvSqlExpr(bvGenerationPct)}, 'purchase_price', IFNULL(spv.purchase_price, 0), 'stock_quantity', spv.stock_quantity, 'variant_image_url', spv.variant_image_url, 'variant_image_urls', spv.variant_image_urls)), ']')
-                        FROM seller_product_variants spv WHERE (spv.seller_product_id = sp.id OR spv.product_id = p.id) AND (spv.is_active = TRUE OR spv.is_active IS NULL)
-                    ) as variants
-                FROM seller_products sp
-                JOIN sellers s ON sp.seller_id = s.id
-                LEFT JOIN merchants m ON s.sellerable_id = m.id AND s.sellerable_type = 'Merchant'
-                LEFT JOIN seller_product_pincodes spp ON sp.id = spp.seller_product_id
-                JOIN products p ON sp.product_id = p.id
-                LEFT JOIN product_subcategories psc ON p.subcategory_id = psc.id
-                LEFT JOIN brands b ON p.brand_id = b.id
-                LEFT JOIN hsn_codes h ON p.hsn_code_id = h.id 
-                WHERE (
-                    p.is_universal_pincode = 1 
-                    OR spp.pincode = ? 
-                    OR spp.pincode = 'ALL'
-                    OR NOT EXISTS (SELECT 1 FROM seller_product_pincodes spp_check WHERE spp_check.seller_product_id = sp.id)
-                ) AND p.is_active = TRUE AND p.is_deleted = FALSE AND sp.is_active = TRUE AND sp.selling_price > 0
-                GROUP BY sp.id 
-                ORDER BY bv_earned DESC, ((sp.mrp - sp.selling_price) / sp.mrp) DESC 
-                LIMIT 25
-            `;
-            topBvParams = [bvGenerationPct, bvGenerationPct, pincode];
-        } else {
-            topBvQuery = `
-                SELECT 
-                    p.id as product_id, p.name, p.description, p.main_image_url, p.gallery_image_urls,
-                    p.category_id, p.subcategory_id,
-                    sp.id as offer_id, b.name as brand_name, sp.selling_price, sp.mrp,
-                    sp.purchase_price, sp.minimum_order_quantity,
-                    COALESCE(m.business_name, s.display_name, 'Earn24 Official') as seller_name,
-                    sp.warranty_type, sp.warranty_months, sp.warranty_covered_by, sp.warranty_period,
-                    sp.has_return_policy, sp.return_window_days, sp.is_replacement_available, sp.replacement_window_days,
-                    IFNULL(sp.is_cod_available, 1) as is_cod_available,
-                    psc.has_return_policy as subcat_has_return_policy, psc.return_window_days as subcat_return_window_days,
-                    psc.is_replacement_available as subcat_is_replacement_available, psc.replacement_window_days as subcat_replacement_window_days,
-                    (SELECT IFNULL(ROUND(AVG(rating), 1), 0) FROM product_reviews WHERE product_id = p.id AND status = 'APPROVED') AS avg_rating,
-                    (SELECT COUNT(*) FROM product_reviews WHERE product_id = p.id AND status = 'APPROVED') AS total_reviews,
-                    GREATEST(0, IF(IFNULL(sp.admin_margin_percent, 0) > 0, (sp.selling_price * (IFNULL(sp.admin_margin_percent, 10.0) / 100)) * (? / 100), ((sp.selling_price / (1 + (IFNULL(h.gst_percentage, 0) / 100))) - sp.purchase_price) * (? / 100))) as bv_earned,
-                    (
-                        SELECT CONCAT('[', GROUP_CONCAT(JSON_OBJECT('attribute_name', attr.name, 'value', av.value)), ']') 
-                        FROM product_attributes pa
-                        JOIN attribute_values av ON pa.attribute_value_id = av.id
-                        JOIN attributes attr ON av.attribute_id = attr.id
-                        WHERE pa.product_id = p.id
-                    ) as attributes,
-                    (
-                        SELECT CONCAT('[', GROUP_CONCAT(JSON_OBJECT('id', spv.id, 'title', spv.title, 'color', spv.color, 'size', spv.size, 'sku', spv.sku, 'price', spv.price, 'mrp', spv.mrp, 'bv_earned', ${buildVariantBvSqlExpr(bvGenerationPct)}, 'purchase_price', IFNULL(spv.purchase_price, 0), 'stock_quantity', spv.stock_quantity, 'variant_image_url', spv.variant_image_url, 'variant_image_urls', spv.variant_image_urls)), ']')
-                        FROM seller_product_variants spv WHERE (spv.seller_product_id = sp.id OR spv.product_id = p.id) AND (spv.is_active = TRUE OR spv.is_active IS NULL)
-                    ) as variants
-                FROM seller_products sp
-                JOIN sellers s ON sp.seller_id = s.id
-                LEFT JOIN merchants m ON s.sellerable_id = m.id AND s.sellerable_type = 'Merchant'
-                JOIN products p ON sp.product_id = p.id
-                LEFT JOIN product_subcategories psc ON p.subcategory_id = psc.id
-                LEFT JOIN brands b ON p.brand_id = b.id
-                LEFT JOIN hsn_codes h ON p.hsn_code_id = h.id 
-                WHERE (
-                    p.is_universal_pincode = 1 
-                    OR NOT EXISTS (SELECT 1 FROM seller_product_pincodes spp_check WHERE spp_check.seller_product_id = sp.id)
-                ) AND p.is_active = TRUE AND p.is_deleted = FALSE AND sp.is_active = TRUE AND sp.selling_price > 0
-                GROUP BY sp.id 
-                ORDER BY bv_earned DESC, ((sp.mrp - sp.selling_price) / sp.mrp) DESC 
-                LIMIT 25
-            `;
-            topBvParams = [bvGenerationPct, bvGenerationPct];
-        }
-
-        const [rawTopBv] = await db.query(topBvQuery, topBvParams);
-        const topBvDeals = (rawTopBv || []).map(p => {
-            let rawHasReturn;
-            if (p.has_return_policy !== null && p.has_return_policy !== undefined) {
-                rawHasReturn = (p.has_return_policy === 1 || p.has_return_policy === true || p.has_return_policy === '1' || p.has_return_policy === 'true');
-            } else if (p.subcat_has_return_policy !== null && p.subcat_has_return_policy !== undefined) {
-                rawHasReturn = (p.subcat_has_return_policy === 1 || p.subcat_has_return_policy === true || p.subcat_has_return_policy === '1' || p.subcat_has_return_policy === 'true');
-            } else {
-                rawHasReturn = true;
-            }
-
-            let rawHasReplacement;
-            if (p.is_replacement_available !== null && p.is_replacement_available !== undefined) {
-                rawHasReplacement = (p.is_replacement_available === 1 || p.is_replacement_available === true || p.is_replacement_available === '1' || p.is_replacement_available === 'true');
-            } else if (p.subcat_is_replacement_available !== null && p.subcat_is_replacement_available !== undefined) {
-                rawHasReplacement = (p.subcat_is_replacement_available === 1 || p.subcat_is_replacement_available === true || p.subcat_is_replacement_available === '1' || p.subcat_is_replacement_available === 'true');
-            } else {
-                rawHasReplacement = true;
-            }
-
-            const returnDays = parseInt(p.return_window_days || p.subcat_return_window_days || 7, 10);
-            const replacementDays = parseInt(p.replacement_window_days || p.subcat_replacement_window_days || 7, 10);
-
-            let parsedGallery = [];
-            try { parsedGallery = typeof p.gallery_image_urls === 'string' ? JSON.parse(p.gallery_image_urls) : p.gallery_image_urls; } catch(e) { parsedGallery = []; }
-
-            let parsedAttr = [];
-            try { parsedAttr = typeof p.attributes === 'string' ? JSON.parse(p.attributes) : p.attributes; } catch(e) { parsedAttr = []; }
-
-            let parsedVars = [];
-            try { parsedVars = typeof p.variants === 'string' ? JSON.parse(p.variants) : p.variants; } catch(e) { parsedVars = []; }
+            const topBvDeals = topBvRows.map(p => enrichRow(p, true));
 
             return {
-                ...p,
-                id: p.product_id,
-                product_id: p.product_id,
-                category_id: p.category_id,
-                subcategory_id: p.subcategory_id,
-                offer_id: p.offer_id,
-                gallery_image_urls: Array.isArray(parsedGallery) ? parsedGallery : [],
-                attributes: Array.isArray(parsedAttr) ? parsedAttr : [],
-                variants: Array.isArray(parsedVars) ? parsedVars : [],
-                has_return_policy: rawHasReturn ? 1 : 0,
-                return_window_days: returnDays,
-                is_replacement_available: rawHasReplacement ? 1 : 0,
-                replacement_window_days: replacementDays,
-                hasReturnPolicy: rawHasReturn,
-                isReplacementAvailable: rawHasReplacement,
-                warranty_type: p.warranty_type || 'no_warranty',
-                warranty_months: p.warranty_months || 0,
-                warranty_period: p.warranty_period || '',
-                warranty_covered_by: p.warranty_covered_by || '',
-            };
-        });
-
-        res.status(200).json({
-            status: true,
-            data: {
                 banners,
                 categories: categoryTree,
                 topBvDeals,
-                productSections: categorizedProducts
-            }
+                productSections,
+            };
         });
+
+        res.status(200).json({ status: true, data });
 
     } catch (error) {
         console.error("Error fetching home screen data:", error);

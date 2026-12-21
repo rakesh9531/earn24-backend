@@ -692,6 +692,28 @@ async function testDatabaseConnection() {
       console.error('Migration warning (non-fatal):', migErr.message);
     }
 
+    // Auto-migration for user_suggestions table (Suggestion Box)
+    try {
+      await connection.query(`
+        CREATE TABLE IF NOT EXISTS \`user_suggestions\` (
+          \`id\` INT AUTO_INCREMENT PRIMARY KEY,
+          \`user_id\` INT NOT NULL,
+          \`category\` VARCHAR(60) NOT NULL DEFAULT 'Other',
+          \`subject\` VARCHAR(150) NOT NULL DEFAULT '',
+          \`message\` TEXT NOT NULL,
+          \`status\` ENUM('NEW', 'REVIEWED', 'IN_PROGRESS', 'IMPLEMENTED', 'CLOSED') DEFAULT 'NEW',
+          \`admin_note\` TEXT NULL,
+          \`created_at\` TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+          \`updated_at\` TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+          INDEX idx_user_suggestions_user_id (user_id),
+          INDEX idx_user_suggestions_status (status)
+        ) ENGINE=InnoDB
+      `);
+      console.log('✅ Migration: user_suggestions table verified.');
+    } catch (suggErr) {
+      console.warn('Migration warning (user_suggestions):', suggErr.message);
+    }
+
     connection.release();
   } catch (error) {
     console.error('Unable to connect to the database:', error);

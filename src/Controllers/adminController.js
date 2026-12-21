@@ -12,6 +12,7 @@ const slugify = require('../utils/slugify')
 const fs = require('fs');
 const path = require('path');
 const binaryMatchingJob = require('../jobs/binaryMatchingJob');
+const { invalidateHomeCache } = require('../utils/homeCache');
 
 
 exports.createAdmin = async (req, res) => {
@@ -583,6 +584,7 @@ exports.addCategory = async (req, res) => {
             updated_at: now
         });
 
+        invalidateHomeCache();
         res.status(201).json({
             status: true,
             message: 'Category created successfully.',
@@ -842,6 +844,7 @@ exports.updateCategory = async (req, res) => {
         values.push(categoryId);
         await db.query(sql, values);
 
+        invalidateHomeCache();
         res.status(200).json({ status: true, message: 'Category updated successfully' });
     } catch (error) {
         console.error('updateCategory error:', error.message);
@@ -897,6 +900,7 @@ exports.deleteCategory = async (req, res) => {
             [updatedAt, categoryId]
         );
 
+        invalidateHomeCache();
         res.status(200).json({
             status: true,
             message: 'Category deleted successfully (soft delete + image removed)'
@@ -979,6 +983,7 @@ exports.addSubCategory = async (req, res) => {
       ]
     );
 
+    invalidateHomeCache();
     res.status(201).json({
       status: true,
       message: 'Subcategory added successfully',
@@ -1146,6 +1151,7 @@ exports.updateSubCategory = async (req, res) => {
     const sql = `UPDATE product_subcategories SET ${fields.join(', ')} WHERE id = ?`;
     await db.query(sql, values);
 
+    invalidateHomeCache();
     res.status(200).json({ status: true, message: 'Subcategory updated successfully' });
   } catch (error) {
     console.error('updateSubCategory error:', error.message);
@@ -1178,6 +1184,7 @@ exports.deleteSubCategory = async (req, res) => {
       [updatedAt, id]
     );
 
+    invalidateHomeCache();
     res.status(200).json({ status: true, message: 'Subcategory deleted successfully' });
   } catch (error) {
     console.error('deleteSubCategory error:', error.message);

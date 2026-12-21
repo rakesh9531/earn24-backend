@@ -53,6 +53,7 @@ const { auth, can } = require('../Middleware/auth');
 const upload = require('../Middleware/upload');
 const pageController = require('../Controllers/pageController');
 const webPageController = require('../Controllers/webPageController');
+const suggestionController = require('../Controllers/suggestionController');
 const createUploader = require('../Middleware/uploaderFactory');
 
 // 2. CALL IT DIRECTLY
@@ -119,6 +120,11 @@ router.get('/mlm/tree-node/:userId', auth, adminController.getDownlineForTreeNod
 // --- App Pages Management (Admin Only) ---
 router.get('/pages/all', auth, can('settings:read'), pageController.getAllPages);
 router.post('/pages/update', auth, can('settings:manage'), pageController.updatePageContent);
+
+// --- User Suggestions Box Management (Admin Only) ---
+router.get('/suggestions', auth, can('settings:read'), suggestionController.getAllSuggestionsAdmin);
+router.patch('/suggestions/:id', auth, can('settings:manage'), suggestionController.updateSuggestionStatusAdmin);
+router.delete('/suggestions/:id', auth, can('settings:manage'), suggestionController.deleteSuggestionAdmin);
 
 // --- Public Access (No Auth needed for Mobile App to read Privacy Policy) ---
 // Note: Register this in your top-level route.js if you want it strictly public

@@ -55,6 +55,7 @@
 const db = require('../../db');
 const Banner = require('../Models/Banner'); 
 const { deleteFile, getRelativeUrl } = require('../utils/fileHelper'); // Make sure this helper exists and works like your brand controller's version
+const { invalidateHomeCache } = require('../utils/homeCache');
 
 // Get all banners for the admin panel
 exports.getAllBanners = async (req, res) => {
@@ -119,6 +120,7 @@ exports.createBanner = async (req, res) => {
         const [result] = await db.query(query, [title, imageUrl, link_to || null, display_order || 0, isActive]);
         
         const [rows] = await db.query('SELECT * FROM banners WHERE id = ?', [result.insertId]);
+        invalidateHomeCache();
         res.status(201).json({ status: true, message: "Banner created successfully.", data: new Banner(rows[0]) });
 
     } catch (error) {
@@ -170,6 +172,7 @@ exports.updateBanner = async (req, res) => {
         await db.query(query, values);
         
         const [rows] = await db.query('SELECT * FROM banners WHERE id = ?', [id]);
+        invalidateHomeCache();
         res.status(200).json({ status: true, message: "Banner updated successfully.", data: new Banner(rows[0]) });
 
     } catch (error) {
@@ -196,6 +199,7 @@ exports.toggleBannerStatus = async (req, res) => {
             return res.status(404).json({ status: false, message: "Banner not found." });
         }
 
+        invalidateHomeCache();
         res.status(200).json({ status: true, message: "Banner status updated successfully." });
 
     } catch (error) {
@@ -223,6 +227,7 @@ exports.deleteBanner = async (req, res) => {
             if (existingBanner[0].image_url) {
                 deleteFile(existingBanner[0].image_url);
             }
+            invalidateHomeCache();
             res.status(200).json({ status: true, message: "Banner deleted successfully." });
         } else {
             res.status(404).json({ status: false, message: "Banner not found or already deleted." });

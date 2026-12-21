@@ -37,6 +37,7 @@ const express = require('express');
 const router = express.Router();
 const userController = require('../Controllers/userController');
 const favoriteController = require('../Controllers/favoriteController');
+const suggestionController = require('../Controllers/suggestionController');
 const { auth } = require('../Middleware/auth'); // Only `auth` is needed here
 
 // Public routes for registration and login are moved to authRoutes.js
@@ -99,6 +100,10 @@ router.get('/wallet/history', auth, userController.getWalletHistory);
 // --- FAVORITES ROUTES ---
 router.post('/favorites/toggle', auth, favoriteController.toggleFavorite);
 router.get('/favorites', auth, favoriteController.getFavorites);
+
+// --- USER SUGGESTIONS BOX ROUTES ---
+router.post('/suggestions', auth, suggestionController.createSuggestion);
+router.get('/suggestions', auth, suggestionController.getMySuggestions);
 
 // --- ACCOUNT DELETION ---
 router.post('/delete-account', auth, userController.deleteUserAccount);

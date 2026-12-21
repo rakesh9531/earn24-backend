@@ -166,6 +166,7 @@ const slugify = require("../utils/slugify");
 const path = require("path");
 const fs = require("fs");
 const { attachVariantBv, buildVariantBvSqlExpr } = require("../utils/bvCalculator");
+const { invalidateHomeCache } = require("../utils/homeCache");
 
 const safeJsonParse = (input, fallback = []) => {
   if (!input) return fallback;
@@ -418,6 +419,7 @@ exports.createMasterProduct = async (req, res) => {
       }
 
       await connection.commit();
+      invalidateHomeCache();
       res
         .status(201)
         .json({
@@ -1014,6 +1016,7 @@ exports.updateMasterProduct = async (req, res) => {
     }
 
     await connection.commit();
+    invalidateHomeCache();
     res.status(200).json({ status: true, message: "Product updated successfully." });
 
   } catch (error) {
