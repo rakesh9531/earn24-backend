@@ -1245,7 +1245,7 @@ exports.getHomeScreenData = async (req, res) => {
             const bvGenerationPct = settingsRows[0] ? parseFloat(settingsRows[0].setting_value) : 80.0;
 
             const baseProductSelect = `
-                p.id as product_id, p.name, p.main_image_url, p.category_id, p.subcategory_id,
+                p.id as product_id, p.name, p.description, p.main_image_url, p.category_id, p.subcategory_id,
                 sp.id as offer_id, b.name as brand_name, sp.selling_price, sp.mrp,
                 sp.purchase_price, sp.admin_margin_percent, IFNULL(h.gst_percentage, 0) as gst_percentage,
                 sp.minimum_order_quantity,

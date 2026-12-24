@@ -20,6 +20,7 @@ const ensureOrderCourierColumns = async () => {
         await db.query("ALTER TABLE orders ADD COLUMN out_for_delivery_at DATETIME NULL").catch(() => {});
         await db.query("ALTER TABLE orders ADD COLUMN shipped_at DATETIME NULL").catch(() => {});
         await db.query("ALTER TABLE orders ADD COLUMN delivered_at DATETIME NULL").catch(() => {});
+        await db.query("ALTER TABLE orders ADD COLUMN delivery_otp_verified TINYINT(1) NOT NULL DEFAULT 0").catch(() => {});
 
         // Self-healing columns on order_items for per-merchant multi-shipment tracking
         await db.query("ALTER TABLE order_items ADD COLUMN delivery_agent_id INT NULL").catch(() => {});
@@ -191,6 +192,8 @@ exports.getMyOrders = async (req, res) => {
                    IFNULL(o.assignment_status, 'ACCEPTED') as assignment_status,
                    o.pickup_otp,
                    IFNULL(o.pickup_status, 'PENDING') as pickup_status,
+                   IFNULL(o.delivery_otp_verified, 0) as delivery_otp_verified,
+                   CASE WHEN o.delivery_otp IS NOT NULL AND o.delivery_otp != '' THEN 1 ELSE 0 END as delivery_otp_sent,
                    u.full_name as customer_name, u.mobile_number as customer_phone, sa.alternate_phone as customer_alt_phone,
                    sa.address_line_1, sa.address_line_2, sa.landmark, sa.city, sa.state, sa.pincode
             FROM orders o
@@ -467,7 +470,7 @@ exports.sendDeliveryOTP = async (req, res) => {
             return res.status(404).json({ status: false, message: "Customer mobile number not found for this order." });
         }
         
-        await db.query("UPDATE orders SET delivery_otp = ? WHERE id = ?", [otp, orderId]);
+        await db.query("UPDATE orders SET delivery_otp = ?, delivery_otp_verified = 0 WHERE id = ?", [otp, orderId]);
         const smsSent = await smsService.sendSms(order[0].mobile_number, otp);
         if (!smsSent) {
             return res.status(502).json({ status: false, message: "Failed to deliver OTP SMS to customer." });
@@ -538,13 +541,13 @@ exports.completeDelivery = async (req, res) => {
         let updateResult = { affectedRows: 0 };
         if (allItemsDelivered) {
             const [res] = await connection.query(
-                "UPDATE orders SET order_status='DELIVERED', payment_status='COMPLETED', payment_method=?, delivery_payment_mode=?, delivery_amount_collected=IFNULL(delivery_amount_collected, 0) + ?, delivery_otp=NULL, delivered_at=NOW() WHERE id=? AND order_status != 'DELIVERED'", 
+                "UPDATE orders SET order_status='DELIVERED', payment_status='COMPLETED', payment_method=?, delivery_payment_mode=?, delivery_amount_collected=IFNULL(delivery_amount_collected, 0) + ?, delivery_otp=NULL, delivery_otp_verified=0, delivered_at=NOW() WHERE id=? AND order_status != 'DELIVERED'", 
                 [finalPaymentMethod, recordedCollectionMode, recordedCollectionAmount, orderId]
             );
             updateResult = res;
         } else {
             await connection.query(
-                "UPDATE orders SET delivery_amount_collected=IFNULL(delivery_amount_collected, 0) + ?, delivery_otp=NULL WHERE id=?", 
+                "UPDATE orders SET delivery_amount_collected=IFNULL(delivery_amount_collected, 0) + ?, delivery_otp=NULL, delivery_otp_verified=0 WHERE id=?", 
                 [recordedCollectionAmount, orderId]
             );
         }
@@ -1029,6 +1032,8 @@ exports.verifyOTP = async (req, res) => {
         if (!storedOtp || !enteredOtp || storedOtp !== enteredOtp) {
             return res.status(400).json({ status: false, message: "Invalid OTP code." });
         }
+
+        await db.query("UPDATE orders SET delivery_otp_verified = 1 WHERE id = ?", [orderId]);
 
         res.json({ status: true, message: "OTP Verified. Proceed to payment." });
     } catch (e) {
