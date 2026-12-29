@@ -5,6 +5,7 @@ const jwt = require('jsonwebtoken');
 const smsService = require('../utils/smsHelper'); // Import the SMS utility
 const commissionService = require('../Services/commissionService');
 const distributionService = require('../Services/distributionService');
+const onboardingAuthService = require('../Services/onboardingAuthService');
 
 // Self-healing columns for courier vs local rider dispatching and tracking timestamps
 const ensureOrderCourierColumns = async () => {
@@ -62,27 +63,79 @@ ensureOrderCourierColumns().catch(() => {});
 exports.login = async (req, res) => {
     const { phoneNumber, password } = req.body;
     try {
-        const [rows] = await db.query("SELECT * FROM delivery_agents WHERE phone_number = ? AND is_active = 1", [phoneNumber]);
+        await onboardingAuthService.ensureOnboardingAuthSchema();
+        const [rows] = await db.query("SELECT * FROM delivery_agents WHERE phone_number = ?", [phoneNumber]);
         if (rows.length === 0) return res.status(401).json({ status: false, message: "Agent account not found." });
 
-        const valid = await bcrypt.compare(password, rows[0].password);
+        const agent = rows[0];
+        if (agent.approval_status === 'PENDING') {
+            return res.status(403).json({ status: false, message: "Your account is pending Admin document verification & approval." });
+        }
+        if (agent.approval_status === 'REJECTED') {
+            return res.status(403).json({ status: false, message: "Your delivery agent application was rejected. Please contact Admin." });
+        }
+        if (!agent.is_active) {
+            return res.status(403).json({ status: false, message: "Your delivery agent account is currently inactive. Please contact Admin." });
+        }
+
+        const valid = await bcrypt.compare(password, agent.password);
         if (!valid) return res.status(401).json({ status: false, message: "Invalid credentials." });
 
-        const token = jwt.sign({ id: rows[0].id, role: 'delivery_agent' }, process.env.JWT_SECRET, { expiresIn: '24h' });
+        const token = jwt.sign({ id: agent.id, role: 'delivery_agent' }, process.env.JWT_SECRET, { expiresIn: '24h' });
         
         // ADD THE PHONE NUMBER HERE
         res.json({ 
             status: true, 
             token, 
             agent: { 
-                name: rows[0].full_name, 
-                id: rows[0].id,
-                phoneNumber: rows[0].phone_number,
-                serviceablePincodes: rows[0].serviceable_pincodes || '',
-                isOnline: rows[0].is_online !== undefined ? rows[0].is_online === 1 : true
+                name: agent.full_name, 
+                id: agent.id,
+                email: agent.email || '',
+                phoneNumber: agent.phone_number,
+                serviceablePincodes: agent.serviceable_pincodes || '',
+                isOnline: agent.is_online !== undefined ? agent.is_online === 1 : true
             } 
         });
     } catch (e) { res.status(500).json({ status: false, message: "Server Error" }); }
+};
+
+/**
+ * Forgot Password - Request Email Verification Link (Email + Mobile verification)
+ */
+exports.requestResetLink = async (req, res) => {
+    try {
+        const result = await onboardingAuthService.requestPasswordResetLink({
+            userType: 'DELIVERY_AGENT',
+            email: req.body.email,
+            mobileNumber: req.body.mobileNumber || req.body.phoneNumber || req.body.phone_number,
+            resetPath: '/reset-password',
+            panelUrl: req.body.panelUrl,
+            defaultPanelUrl: process.env.DELIVERY_AGENT_PANEL_URL || 'https://delivery.earn24.in',
+            reqOrigin: req.headers.origin,
+        });
+        return res.status(result.statusCode).json({ status: result.ok, message: result.message });
+    } catch (error) {
+        console.error('Delivery agent requestResetLink error:', error);
+        res.status(500).json({ status: false, message: 'Failed to send verification link.' });
+    }
+};
+
+/**
+ * Forgot Password - Complete Reset via Token + Confirmation Email
+ */
+exports.resetPasswordWithLink = async (req, res) => {
+    try {
+        const result = await onboardingAuthService.resetPasswordWithToken({
+            userType: 'DELIVERY_AGENT',
+            token: req.body.token,
+            newPassword: req.body.newPassword || req.body.new_password,
+            confirmPassword: req.body.confirmPassword || req.body.confirm_password,
+        });
+        return res.status(result.statusCode).json({ status: result.ok, message: result.message });
+    } catch (error) {
+        console.error('Delivery agent resetPasswordWithLink error:', error);
+        res.status(500).json({ status: false, message: 'Failed to reset password.' });
+    }
 };
 
 
@@ -447,7 +500,7 @@ exports.startDelivery = async (req, res) => {
 
 // 2. NEW: Trigger dynamic random 6-digit OTP when agent reaches customer
 exports.sendDeliveryOTP = async (req, res) => {
-    const { orderId } = req.body;
+    const { orderId, isResend } = req.body;
     if (!orderId) {
         return res.status(400).json({ status: false, message: "Order ID is required." });
     }
@@ -478,7 +531,7 @@ exports.sendDeliveryOTP = async (req, res) => {
         
         res.json({
             status: true,
-            message: "OTP sent to customer.",
+            message: isResend ? "A new OTP has been resent to the customer." : "OTP sent to customer.",
             ...(isMockSms ? { debug_otp: otp } : {})
         });
     } catch (e) { res.status(500).json({ status: false, message: "Failed to send OTP." }); }

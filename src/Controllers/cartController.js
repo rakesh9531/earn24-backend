@@ -1,5 +1,6 @@
 const db = require('../../db');
 const { computeUnitBv, resolveEffectivePurchasePrice } = require('../utils/bvCalculator');
+const { evaluateCartStockIssues, resolveAvailableStock } = require('../utils/stockValidationHelper');
 
 // --- AUTOMATIC SCHEMA MIGRATION: REMOVE RESTRICTIVE UNIQUE INDEX ON CART ITEMS ---
 (async () => {
@@ -67,7 +68,13 @@ exports.getCart = async (req, res) => {
                 b.name as brand_name,
                 COALESCE(spv.price, sp.selling_price) as selling_price,
                 COALESCE(spv.mrp, sp.mrp) as mrp,
-                sp.minimum_order_quantity, COALESCE(NULLIF(spv.purchase_price, 0), sp.purchase_price) as purchase_price, h.gst_percentage,
+                sp.minimum_order_quantity,
+                COALESCE(spv.stock_quantity, sp.quantity) as stock_quantity,
+                sp.quantity as product_stock_quantity,
+                spv.stock_quantity as variant_stock_quantity,
+                sp.is_active as sp_is_active,
+                IFNULL(spv.is_active, 1) as spv_is_active,
+                COALESCE(NULLIF(spv.purchase_price, 0), sp.purchase_price) as purchase_price, h.gst_percentage,
                 IFNULL(sp.is_cod_available, 1) as is_cod_available,
                 s.display_name as seller_name,
                 spv.title as variant_title, spv.color as variant_color, spv.size as variant_size, spv.sku as variant_sku,
@@ -331,8 +338,12 @@ exports.validateCartForCheckout = async (req, res) => {
         const [rows] = await db.query(
             `SELECT 
                 sp.id as offer_id,
+                p.id as product_id,
+                p.name as product_name,
                 sp.selling_price,
                 sp.mrp,
+                sp.quantity as product_stock_quantity,
+                sp.is_active as sp_is_active,
                 sp.purchase_price,
                 sp.admin_margin_percent,
                 h.gst_percentage,
@@ -350,7 +361,7 @@ exports.validateCartForCheckout = async (req, res) => {
         let variantMap = {};
         if (variantIds.length > 0) {
             const [variantRows] = await db.query(
-                "SELECT id, price, mrp, purchase_price FROM seller_product_variants WHERE id IN (?)",
+                "SELECT id, title, price, mrp, purchase_price, stock_quantity as variant_stock_quantity, IFNULL(is_active, 1) as spv_is_active FROM seller_product_variants WHERE id IN (?)",
                 [variantIds]
             );
             variantMap = variantRows.reduce((acc, v) => {
@@ -364,6 +375,7 @@ exports.validateCartForCheckout = async (req, res) => {
             return acc;
         }, {});
 
+        const stockCheckPayload = [];
         const validatedItems = items.map(item => {
             const info = infoMap[item.offer_id];
             const variantInfo = item.seller_product_variant_id ? variantMap[item.seller_product_variant_id] : null;
@@ -372,6 +384,7 @@ exports.validateCartForCheckout = async (req, res) => {
             let liveSellingPrice = item.selling_price;
             let liveMrp = item.mrp;
             let liveBvEarned = item.bv_earned;
+            let liveStock = item.stock_quantity;
 
             if (info) {
                 if (info.is_universal_pincode === 1 || info.restriction_count === 0) {
@@ -394,18 +407,41 @@ exports.validateCartForCheckout = async (req, res) => {
                     adminMarginPercent: info.admin_margin_percent,
                     bvGenerationPct,
                 }).toFixed(2);
+
+                const stockRow = {
+                    cart_item_id: item.cart_item_id || item.id,
+                    offer_id: item.offer_id,
+                    seller_product_id: item.offer_id,
+                    seller_product_variant_id: item.seller_product_variant_id || null,
+                    variant_id: variantInfo ? variantInfo.id : null,
+                    product_id: info.product_id,
+                    product_name: info.product_name || item.name,
+                    variant_title: variantInfo?.title || item.variant_title || null,
+                    quantity: item.quantity,
+                    product_stock_quantity: info.product_stock_quantity,
+                    variant_stock_quantity: variantInfo ? variantInfo.variant_stock_quantity : null,
+                    sp_is_active: info.sp_is_active,
+                    spv_is_active: variantInfo ? variantInfo.spv_is_active : 1,
+                };
+                liveStock = resolveAvailableStock(stockRow);
+                if (isAvailable) {
+                    stockCheckPayload.push(stockRow);
+                }
             }
             return {
                 ...item,
                 selling_price: liveSellingPrice,
                 mrp: liveMrp,
                 bv_earned: liveBvEarned,
+                stock_quantity: liveStock,
                 is_available: isAvailable,
                 is_cod_available: isCodAvailable
             };
         });
 
-        res.status(200).json({ status: true, data: validatedItems });
+        const stockIssues = evaluateCartStockIssues(stockCheckPayload);
+
+        res.status(200).json({ status: true, data: validatedItems, stockIssues });
 
     } catch (error) {
         console.error("Error validating cart for checkout:", error);

@@ -13,6 +13,7 @@ const fs = require('fs');
 const path = require('path');
 const binaryMatchingJob = require('../jobs/binaryMatchingJob');
 const { invalidateHomeCache } = require('../utils/homeCache');
+const onboardingAuthService = require('../Services/onboardingAuthService');
 
 
 exports.createAdmin = async (req, res) => {
@@ -1236,23 +1237,89 @@ exports.getAllMerchants = async (req, res) => {
 };
 
 
+exports.sendMerchantOnboardingOtp = async (req, res) => {
+    try {
+        const result = await onboardingAuthService.sendOnboardingOtp({
+            purpose: 'MERCHANT_ONBOARD',
+            phoneNumber: req.body.phone_number || req.body.phoneNumber,
+        });
+        return res.status(result.statusCode).json({
+            status: result.ok,
+            message: result.message,
+        });
+    } catch (error) {
+        console.error("Error sending merchant onboarding OTP:", error);
+        res.status(500).json({ status: false, message: "Failed to send OTP." });
+    }
+};
+
+exports.verifyMerchantOnboardingOtp = async (req, res) => {
+    try {
+        const result = await onboardingAuthService.verifyOnboardingOtp({
+            purpose: 'MERCHANT_ONBOARD',
+            phoneNumber: req.body.phone_number || req.body.phoneNumber,
+            otp: req.body.otp,
+        });
+        return res.status(result.statusCode).json({
+            status: result.ok,
+            message: result.message,
+            verificationToken: result.verificationToken || null,
+        });
+    } catch (error) {
+        console.error("Error verifying merchant onboarding OTP:", error);
+        res.status(500).json({ status: false, message: "Failed to verify OTP." });
+    }
+};
+
+
 exports.createMerchantByAdmin = async (req, res) => {
-    // --- THE FIX: Destructure pincode from the request body ---
     const {
         business_name, owner_name, phone_number, email, password,
-        gst_number, pan_number, business_address, pincode
+        tax_registration_type, gst_number, gst_enrolment_id,
+        pan_number, business_address, pincode,
+        otp, otpVerificationToken
     } = req.body;
 
-    // --- THE FIX: Add pincode to the validation ---
-    if (!business_name || !owner_name || !phone_number || !email || !password || !business_address || !pincode) {
+    const cleanPhone = onboardingAuthService.normalizePhone(phone_number);
+    const cleanEmail = onboardingAuthService.normalizeEmail(email);
+
+    if (!business_name || !owner_name || !cleanPhone || !cleanEmail || !password || !business_address || !pincode) {
         return res.status(400).json({ status: false, message: 'All required fields, including pincode, must be provided.' });
     }
+    if (!onboardingAuthService.isValidEmail(cleanEmail)) {
+        return res.status(400).json({ status: false, message: 'Please provide a valid email address.' });
+    }
 
-    const connection = await db.getConnection();
+    const taxValidation = onboardingAuthService.validateTaxRegistration({
+        tax_registration_type,
+        gst_number,
+        gst_enrolment_id,
+    });
+    if (!taxValidation.valid) {
+        return res.status(400).json({ status: false, message: taxValidation.message });
+    }
+
+    let connection;
     try {
+        await onboardingAuthService.ensureOnboardingAuthSchema();
+
+        const otpCheck = await onboardingAuthService.consumeVerifiedOnboardingOtp({
+            purpose: 'MERCHANT_ONBOARD',
+            phoneNumber: cleanPhone,
+            verificationToken: otpVerificationToken,
+            otp,
+        });
+        if (!otpCheck.ok) {
+            return res.status(otpCheck.statusCode).json({ status: false, message: otpCheck.message });
+        }
+
+        connection = await db.getConnection();
         await connection.beginTransaction();
 
-        const [existing] = await connection.query('SELECT id FROM merchants WHERE email = ? OR phone_number = ?', [email, phone_number]);
+        const [existing] = await connection.query(
+            'SELECT id FROM merchants WHERE (LOWER(TRIM(email)) = ? OR phone_number = ?) AND is_deleted = 0',
+            [cleanEmail, cleanPhone]
+        );
         if (existing.length > 0) {
             throw new Error('A merchant with this email or phone number already exists.');
         }
@@ -1267,29 +1334,36 @@ exports.createMerchantByAdmin = async (req, res) => {
 
         const merchantSql = `
             INSERT INTO merchants 
-            (business_name, owner_name, phone_number, email, password, gst_number, pan_number, business_address, pincode, pan_card_doc, aadhaar_card_doc, gst_cert_doc, bank_passbook_doc, admin_approval_status, is_active, created_at, updated_at) 
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', 0, ?, ?)
+            (business_name, owner_name, phone_number, email, password, tax_registration_type, gst_number, gst_enrolment_id, pan_number, business_address, pincode, pan_card_doc, aadhaar_card_doc, gst_cert_doc, bank_passbook_doc, admin_approval_status, is_active, created_at, updated_at) 
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', 0, ?, ?)
         `;
 
-        
         const [merchantResult] = await connection.query(merchantSql, [
-            business_name, owner_name, phone_number, email, hashedPassword,
-            gst_number || null, pan_number || null, business_address, pincode,
+            business_name.trim(), owner_name.trim(), cleanPhone, cleanEmail, hashedPassword,
+            taxValidation.taxType, taxValidation.gstNumber, taxValidation.gstEnrolmentId,
+            pan_number ? String(pan_number).trim().toUpperCase() : null,
+            business_address.trim(), pincode.trim(),
             panDoc, aadhaarDoc, gstDoc, passbookDoc, now, now
         ]);
         const newMerchantId = merchantResult.insertId;
 
         const sellerSql = `INSERT INTO sellers (sellerable_id, sellerable_type, display_name, created_at) VALUES (?, ?, ?, ?)`;
-        await connection.query(sellerSql, [newMerchantId, 'Merchant', business_name, now]);
-
+        await connection.query(sellerSql, [newMerchantId, 'Merchant', business_name.trim(), now]);
 
         await connection.commit();
 
+        await onboardingAuthService.sendAccountWelcomeEmail({
+            roleLabel: 'Merchant',
+            name: owner_name.trim(),
+            businessName: business_name.trim(),
+            email: cleanEmail,
+            phoneNumber: cleanPhone,
+        });
+
         res.status(201).json({ status: true, message: 'Merchant registered successfully. Account is pending admin approval.', merchantId: newMerchantId });
 
-
     } catch (error) {
-        await connection.rollback();
+        if (connection) await connection.rollback().catch(() => {});
         console.error("Error creating merchant by admin:", error);
         res.status(409).json({ status: false, message: error.message || 'An error occurred.' });
     } finally {
@@ -1920,6 +1994,7 @@ exports.getFundDistributionReport = async (req, res) => {
  */
 exports.getAllMerchants = async (req, res) => {
     try {
+        await onboardingAuthService.ensureOnboardingAuthSchema();
         const { status, search, pincode, kycStatus, dateFrom, dateTo } = req.query;
         let whereClause = "WHERE is_deleted = 0";
         const params = [];
@@ -1938,7 +2013,7 @@ exports.getAllMerchants = async (req, res) => {
             params.push(`%${pincode}%`);
         }
         if (kycStatus === 'gst_missing') {
-            whereClause += " AND (gst_number IS NULL OR gst_number = '')";
+            whereClause += " AND ((gst_number IS NULL OR gst_number = '') AND (gst_enrolment_id IS NULL OR gst_enrolment_id = ''))";
         } else if (kycStatus === 'complete') {
             whereClause += " AND (pan_card_doc IS NOT NULL AND bank_passbook_doc IS NOT NULL)";
         } else if (kycStatus === 'incomplete') {
@@ -1954,7 +2029,8 @@ exports.getAllMerchants = async (req, res) => {
         }
 
         const query = `
-            SELECT id, business_name, owner_name, email, phone_number, gst_number, pan_number, business_address, pincode,
+            SELECT id, business_name, owner_name, email, phone_number,
+                   tax_registration_type, gst_number, gst_enrolment_id, pan_number, business_address, pincode,
                    pan_card_doc, aadhaar_card_doc, gst_cert_doc, bank_passbook_doc, 
                    IFNULL(admin_approval_status, 'APPROVED') as admin_approval_status, 
                    is_active, created_at
@@ -2167,25 +2243,68 @@ exports.toggleMerchantStatus = async (req, res) => {
 exports.updateMerchantByAdmin = async (req, res) => {
     const { merchantId } = req.params;
     const {
-        business_name, owner_name, phone_number, email,
-        gst_number, pan_number, business_address, pincode
+        business_name, owner_name, phone_number, email, password,
+        tax_registration_type, gst_number, gst_enrolment_id,
+        pan_number, business_address, pincode
     } = req.body;
 
     try {
+        await onboardingAuthService.ensureOnboardingAuthSchema();
+
+        const taxValidation = onboardingAuthService.validateTaxRegistration({
+            tax_registration_type,
+            gst_number,
+            gst_enrolment_id,
+        });
+        if (!taxValidation.valid) {
+            return res.status(400).json({ status: false, message: taxValidation.message });
+        }
+
+        const cleanPhone = onboardingAuthService.normalizePhone(phone_number);
+        const cleanEmail = onboardingAuthService.normalizeEmail(email);
+
+        if (!business_name || !owner_name || !cleanPhone || !cleanEmail || !business_address || !pincode) {
+            return res.status(400).json({ status: false, message: "All required merchant profile fields must be provided." });
+        }
+        if (!onboardingAuthService.isValidEmail(cleanEmail)) {
+            return res.status(400).json({ status: false, message: "Please provide a valid email address." });
+        }
+
+        const [dupCheck] = await db.query(
+            "SELECT id FROM merchants WHERE id != ? AND (LOWER(TRIM(email)) = ? OR phone_number = ?) AND is_deleted = 0 LIMIT 1",
+            [merchantId, cleanEmail, cleanPhone]
+        );
+        if (dupCheck.length > 0) {
+            return res.status(409).json({ status: false, message: "Another merchant already uses this email or mobile number." });
+        }
+
         const panDoc = req.files?.pan_card_doc?.[0]?.path;
         const aadhaarDoc = req.files?.aadhaar_card_doc?.[0]?.path;
         const gstDoc = req.files?.gst_cert_doc?.[0]?.path;
         const passbookDoc = req.files?.bank_passbook_doc?.[0]?.path;
+        const now = moment().tz('Asia/Kolkata').format('YYYY-MM-DD HH:mm:ss');
 
         let updateSql = `
             UPDATE merchants SET 
                 business_name = ?, owner_name = ?, phone_number = ?, email = ?, 
-                gst_number = ?, pan_number = ?, business_address = ?, pincode = ?
+                tax_registration_type = ?, gst_number = ?, gst_enrolment_id = ?,
+                pan_number = ?, business_address = ?, pincode = ?, updated_at = ?
         `;
         const params = [
-            business_name, owner_name, phone_number, email,
-            gst_number || null, pan_number || null, business_address, pincode
+            business_name.trim(), owner_name.trim(), cleanPhone, cleanEmail,
+            taxValidation.taxType, taxValidation.gstNumber, taxValidation.gstEnrolmentId,
+            pan_number ? String(pan_number).trim().toUpperCase() : null,
+            business_address.trim(), pincode.trim(), now
         ];
+
+        if (password && String(password).trim() !== '' && String(password).trim() !== '***') {
+            if (String(password).trim().length < 6) {
+                return res.status(400).json({ status: false, message: "New password must be at least 6 characters." });
+            }
+            const hashedPassword = await bcrypt.hash(String(password).trim(), 10);
+            updateSql += `, password = ?`;
+            params.push(hashedPassword);
+        }
 
         if (panDoc) { updateSql += `, pan_card_doc = ?`; params.push(panDoc); }
         if (aadhaarDoc) { updateSql += `, aadhaar_card_doc = ?`; params.push(aadhaarDoc); }
@@ -2196,6 +2315,10 @@ exports.updateMerchantByAdmin = async (req, res) => {
         params.push(merchantId);
 
         await db.query(updateSql, params);
+        await db.query(
+            `UPDATE sellers SET display_name = ? WHERE sellerable_id = ? AND sellerable_type = 'Merchant'`,
+            [business_name.trim(), merchantId]
+        ).catch(() => {});
 
         res.status(200).json({ status: true, message: "Merchant details updated successfully." });
     } catch (error) {
@@ -2215,7 +2338,8 @@ exports.getMerchantDetailsForAdmin = async (req, res) => {
     try {
         // 1. Merchant Profile & Documents
         const [mRows] = await db.query(`
-            SELECT id, business_name, owner_name, email, phone_number, gst_number, pan_number, business_address, pincode,
+            SELECT id, business_name, owner_name, email, phone_number,
+                   tax_registration_type, gst_number, gst_enrolment_id, pan_number, business_address, pincode,
                    pan_card_doc, aadhaar_card_doc, gst_cert_doc, bank_passbook_doc,
                    IFNULL(admin_approval_status, 'APPROVED') as admin_approval_status, is_active, created_at
             FROM merchants WHERE id = ?

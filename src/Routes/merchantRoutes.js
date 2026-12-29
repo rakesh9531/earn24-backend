@@ -14,6 +14,8 @@ router.post('/register', merchant.registerMerchant);
 router.post('/login',    merchant.loginMerchant);
 router.post('/forgot-password/request-otp', merchant.requestMerchantPasswordOtp);
 router.post('/forgot-password/reset-password', merchant.verifyMerchantOtpAndResetPassword);
+router.post('/forgot-password/request-link', merchant.requestPasswordResetLink);
+router.post('/forgot-password/reset', merchant.resetPasswordWithLink);
 
 // ══ Merchant Password & Settings ══
 router.post('/change-password', auth, merchant.changeMerchantPassword);

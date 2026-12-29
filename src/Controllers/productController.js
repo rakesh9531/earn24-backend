@@ -1920,6 +1920,8 @@ exports.searchProducts = async (req, res) => {
                 sp.selling_price, 
                 sp.mrp, 
                 sp.minimum_order_quantity,
+                sp.quantity as stock_quantity,
+                sp.has_variants,
                 p.popularity,
                 IFNULL(sp.avg_rating, IFNULL(p.avg_rating, 0)) as avg_rating,
                 IFNULL(sp.total_reviews, IFNULL(p.total_reviews, 0)) as total_reviews,

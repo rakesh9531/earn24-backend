@@ -3,8 +3,10 @@ const router = express.Router();
 const deliveryAppController = require('../Controllers/deliveryAppController');
 const { auth } = require('../Middleware/auth'); // Your existing JWT auth middleware
 
-// 1. Authentication for Agent
+// 1. Authentication & Password Reset for Agent
 router.post('/login', deliveryAppController.login);
+router.post('/forgot-password/request-link', deliveryAppController.requestResetLink);
+router.post('/forgot-password/reset', deliveryAppController.resetPasswordWithLink);
 
 // 2. Fetch Assigned Orders
 router.get('/my-orders', auth, deliveryAppController.getMyOrders);

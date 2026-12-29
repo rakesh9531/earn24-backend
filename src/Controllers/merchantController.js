@@ -4,6 +4,7 @@ const jwt = require('jsonwebtoken');
 const moment = require('moment-timezone');
 const fs = require('fs');
 const path = require('path');
+const onboardingAuthService = require('../Services/onboardingAuthService');
 
 const ensureSellerProductColumns = async (targetDb = db) => {
     try {
@@ -1093,6 +1094,39 @@ exports.updateMerchantProduct = async (req, res) => {
 /**
  * Request Password Reset OTP for Merchant
  */
+exports.requestPasswordResetLink = async (req, res) => {
+    try {
+        const result = await onboardingAuthService.requestPasswordResetLink({
+            userType: 'MERCHANT',
+            email: req.body.email,
+            mobileNumber: req.body.mobileNumber || req.body.phone_number || req.body.phoneNumber,
+            resetPath: '/merchant/reset-password',
+            panelUrl: req.body.panelUrl,
+            defaultPanelUrl: process.env.ADMIN_PANEL_URL || 'https://newadmin.earn24.in',
+            reqOrigin: req.headers.origin,
+        });
+        return res.status(result.statusCode).json({ status: result.ok, message: result.message });
+    } catch (e) {
+        console.error('Error requesting merchant password reset link:', e);
+        res.status(500).json({ status: false, message: 'Failed to send verification link.' });
+    }
+};
+
+exports.resetPasswordWithLink = async (req, res) => {
+    try {
+        const result = await onboardingAuthService.resetPasswordWithToken({
+            userType: 'MERCHANT',
+            token: req.body.token,
+            newPassword: req.body.newPassword || req.body.new_password,
+            confirmPassword: req.body.confirmPassword || req.body.confirm_password,
+        });
+        return res.status(result.statusCode).json({ status: result.ok, message: result.message });
+    } catch (e) {
+        console.error('Error resetting merchant password with token:', e);
+        res.status(500).json({ status: false, message: 'Failed to reset password.' });
+    }
+};
+
 exports.requestMerchantPasswordOtp = async (req, res) => {
     const { login } = req.body;
     if (!login) {

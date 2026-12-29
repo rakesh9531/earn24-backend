@@ -9,6 +9,7 @@ const commissionService = require('../Services/commissionService');
 const distributionService = require('../Services/distributionService');
 const invoiceService = require('../Services/invoiceService');
 const { computeUnitBv, resolveEffectivePurchasePrice } = require('../utils/bvCalculator');
+const { evaluateCartStockIssues, formatStockIssuesSummary } = require('../utils/stockValidationHelper');
 
 // Helper function to generate a unique order number
 const generateOrderNumber = () => {
@@ -54,7 +55,12 @@ exports.createOrder = async (req, res) => {
             SELECT 
                 ci.id as cart_item_id, ci.quantity, ci.seller_product_variant_id,
                 sp.id as seller_product_id, p.id as product_id, p.name as product_name,
-                sp.selling_price, sp.purchase_price, sp.admin_margin_percent, h.gst_percentage, u.sponsor_id, sp.quantity as stock_available,
+                sp.selling_price, sp.purchase_price, sp.admin_margin_percent, h.gst_percentage, u.sponsor_id,
+                COALESCE(spv.stock_quantity, sp.quantity) as stock_available,
+                sp.quantity as product_stock_quantity,
+                spv.stock_quantity as variant_stock_quantity,
+                sp.is_active as sp_is_active,
+                IFNULL(spv.is_active, 1) as spv_is_active,
                 IFNULL(sp.is_cod_available, 1) as is_cod_available,
                 spv.id as variant_id, spv.title as variant_title, spv.color as variant_color,
                 spv.size as variant_size, spv.sku as variant_sku, spv.price as variant_price,
@@ -113,12 +119,23 @@ exports.createOrder = async (req, res) => {
             bvGenerationPct,
         });
 
-        // 4. Calculate Totals (Subtotal & BV)
+        // 4. Validate ALL items against live stock before calculating totals
+        const stockIssues = evaluateCartStockIssues(items);
+        if (stockIssues.length > 0) {
+            await connection.rollback();
+            return res.status(409).json({
+                status: false,
+                code: 'INSUFFICIENT_STOCK',
+                message: formatStockIssuesSummary(stockIssues),
+                stockIssues,
+            });
+        }
+
+        // Calculate Totals (Subtotal & BV)
         let calculatedTotalBv = 0;
         let finalSubtotal = 0;
         for (const item of items) {
             const effectivePrice = item.variant_price ? parseFloat(item.variant_price) : parseFloat(item.selling_price);
-            if (item.quantity > item.stock_available) throw new Error(`Insufficient stock for ${item.product_name}`);
 
             const bvEarnedPerUnit = computeOrderLineBv(item, effectivePrice);
 
@@ -1461,7 +1478,12 @@ exports.initiatePayUPayment = async (req, res) => {
             SELECT 
                 ci.id as cart_item_id, ci.quantity, ci.seller_product_variant_id,
                 sp.id as seller_product_id, p.id as product_id, p.name as product_name,
-                sp.selling_price, sp.purchase_price, sp.admin_margin_percent, h.gst_percentage, sp.quantity as stock_available,
+                sp.selling_price, sp.purchase_price, sp.admin_margin_percent, h.gst_percentage,
+                COALESCE(spv.stock_quantity, sp.quantity) as stock_available,
+                sp.quantity as product_stock_quantity,
+                spv.stock_quantity as variant_stock_quantity,
+                sp.is_active as sp_is_active,
+                IFNULL(spv.is_active, 1) as spv_is_active,
                 spv.id as variant_id, spv.title as variant_title, spv.price as variant_price, spv.purchase_price as variant_purchase_price
             FROM cart_items ci
             JOIN seller_products sp ON ci.seller_product_id = sp.id
@@ -1483,6 +1505,17 @@ exports.initiatePayUPayment = async (req, res) => {
         }
 
         if (cartItems.length === 0) throw new Error('No items selected for payment.');
+
+        const payuStockIssues = evaluateCartStockIssues(cartItems);
+        if (payuStockIssues.length > 0) {
+            await connection.rollback();
+            return res.status(409).json({
+                status: false,
+                code: 'INSUFFICIENT_STOCK',
+                message: formatStockIssuesSummary(payuStockIssues),
+                stockIssues: payuStockIssues,
+            });
+        }
 
         // Fetch Delivery & BV Settings
         const [settingsRows] = await connection.query("SELECT setting_key, setting_value FROM app_settings");

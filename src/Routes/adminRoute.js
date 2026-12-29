@@ -97,6 +97,8 @@ const merchantDocUpload = upload.fields([
 
 
 router.get("/merchants/all", auth, can('users:read'), adminController.getAllMerchants);
+router.post("/merchants/send-otp", auth, can('merchants:create'), adminController.sendMerchantOnboardingOtp);
+router.post("/merchants/verify-otp", auth, can('merchants:create'), adminController.verifyMerchantOnboardingOtp);
 router.post("/merchants/create", auth, can('merchants:create'), merchantDocUpload, adminController.createMerchantByAdmin);
 router.put("/merchants/:merchantId", auth, merchantDocUpload, adminController.updateMerchantByAdmin);
 router.post("/merchants/action/:merchantId", auth, adminController.approveOrRejectMerchant);
