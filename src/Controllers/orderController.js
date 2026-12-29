@@ -11,6 +11,33 @@ const invoiceService = require('../Services/invoiceService');
 const { computeUnitBv, resolveEffectivePurchasePrice } = require('../utils/bvCalculator');
 const { evaluateCartStockIssues, formatStockIssuesSummary } = require('../utils/stockValidationHelper');
 
+const isOrderItemActive = (it) =>
+    it &&
+    it.item_status !== 'CANCELLED' &&
+    it.status !== 'CANCELLED' &&
+    it.item_status !== 'RETURNED' &&
+    it.status !== 'RETURNED' &&
+    it.return_status !== 'REFUNDED';
+
+const computeParcelBillingTotals = ({ targetItems, allItems, orderDeliveryFee, isAdminRequester }) => {
+    const activeItems = (targetItems || []).filter(isOrderItemActive);
+    const parcelSubtotal = activeItems.reduce(
+        (acc, it) => acc + parseFloat(it.total_price || (it.price_per_unit * it.quantity) || 0),
+        0
+    );
+    const includesAllOrderItems = (targetItems || []).length === (allItems || []).length;
+    const includeDeliveryFee = activeItems.length > 0 && (includesAllOrderItems || isAdminRequester);
+    const effectiveDeliveryFee = includeDeliveryFee ? parseFloat(orderDeliveryFee || 0) : 0;
+    const parcelGrandTotal = activeItems.length > 0
+        ? Math.round((parcelSubtotal + effectiveDeliveryFee) * 100) / 100
+        : 0;
+    return {
+        subtotal: Math.round(parcelSubtotal * 100) / 100,
+        deliveryFee: Math.round(effectiveDeliveryFee * 100) / 100,
+        grandTotal: parcelGrandTotal,
+    };
+};
+
 // Helper function to generate a unique order number
 const generateOrderNumber = () => {
     const date = new Date();
@@ -783,9 +810,15 @@ exports.downloadInvoice = async (req, res) => {
 
         // Recalculate financial totals if this is an Admin or Merchant specific bill
         if (isAdminRequester || isMerchantRequester) {
-            const parcelTotal = targetItems.reduce((acc, it) => acc + parseFloat(it.total_price || (it.price_per_unit * it.quantity) || 0), 0);
-            order.subtotal = parcelTotal;
-            order.total_amount = parcelTotal;
+            const billing = computeParcelBillingTotals({
+                targetItems,
+                allItems: itemRows,
+                orderDeliveryFee: order.delivery_fee,
+                isAdminRequester,
+            });
+            order.subtotal = billing.subtotal;
+            order.delivery_fee = billing.deliveryFee;
+            order.total_amount = billing.grandTotal;
         }
 
         // Dynamic Seller Resolution:
@@ -953,7 +986,12 @@ exports.downloadShippingLabel = async (req, res) => {
             items = itemRows.filter(i => !isMerchantOrderItem(i));
         }
 
-        const parcelTotal = items.reduce((sum, it) => sum + parseFloat(it.total_price || (it.price_per_unit * it.quantity) || 0), 0);
+        const billing = computeParcelBillingTotals({
+            targetItems: items,
+            allItems: itemRows,
+            orderDeliveryFee: order.delivery_fee,
+            isAdminRequester,
+        });
 
         let seller;
         if (isAdminRequester) {
@@ -973,7 +1011,7 @@ exports.downloadShippingLabel = async (req, res) => {
         }
 
         const isPrepaid = (order.payment_method === 'WALLET' || order.payment_method === 'ONLINE' || order.payment_method === 'PAYU' || order.payment_status === 'COMPLETED' || order.payment_status === 'PAID');
-        const collectAmount = (isAdminRequester || isMerchantRequester) ? parcelTotal : parseFloat(order.total_amount || 0);
+        const collectAmount = (isAdminRequester || isMerchantRequester) ? billing.grandTotal : parseFloat(order.total_amount || 0);
         const paymentLabel = isPrepaid ? 'PREPAID - DO NOT COLLECT CASH' : `CASH ON DELIVERY (COLLECT ₹${collectAmount.toFixed(2)})`;
         const routingMode = (order.dispatch_mode === 'SHIPROCKET_COURIER' || order.tracking_number)
             ? `COURIER: ${order.courier_name || 'Shiprocket Partner'}` 

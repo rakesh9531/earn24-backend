@@ -121,8 +121,10 @@ exports.generateThermalInvoiceHTML = (order, user, seller) => {
     });
 
     const subtotal = activeSubtotal > 0 ? activeSubtotal : parseFloat(order.subtotal || 0);
-    const deliveryFee = parseFloat(order.delivery_fee || 0);
-    const grandTotal = parseFloat(order.total_amount || (subtotal + deliveryFee));
+    const deliveryFee = subtotal > 0 ? parseFloat(order.delivery_fee || 0) : 0;
+    const grandTotal = subtotal > 0
+        ? Math.round((subtotal + deliveryFee) * 100) / 100
+        : parseFloat(order.total_amount || 0);
 
     const paymentMethodRaw = (order.payment_method || '').toUpperCase();
     let paymentMode = "Online";
@@ -545,8 +547,10 @@ exports.generateInvoicePDF = (order, user, seller) => {
 
         // Summary
         const subtotal = activeSubtotal > 0 ? activeSubtotal : parseFloat(order.subtotal || 0);
-        const fee = parseFloat(order.delivery_fee || 0);
-        const grandTotal = parseFloat(order.total_amount || (subtotal + fee));
+        const fee = subtotal > 0 ? parseFloat(order.delivery_fee || 0) : 0;
+        const grandTotal = subtotal > 0
+            ? Math.round((subtotal + fee) * 100) / 100
+            : parseFloat(order.total_amount || 0);
 
         doc.text(`Subtotal                              Rs.${subtotal.toFixed(2)}`);
         doc.text(`Delivery Fee                          Rs.${fee.toFixed(2)}`);
@@ -559,10 +563,13 @@ exports.generateInvoicePDF = (order, user, seller) => {
         // Payment
         doc.font('Courier-Bold').text("PAYMENT", { align: 'center' });
         doc.font('Courier');
+        const payMethod = (order.payment_method || 'Online').toUpperCase();
         const isPaid = ['PAID', 'COMPLETED', 'SUCCESS'].includes((order.payment_status || '').toUpperCase());
-        doc.text(`Payment Mode: ${(order.payment_method || 'Online').toUpperCase()}`);
-        doc.text(`Payment Status: ${isPaid ? 'PAID' : 'PENDING'}`);
-        doc.text(`Amount Paid:                          Rs.${grandTotal.toFixed(2)}`);
+        const payStatusLabel = isPaid ? 'PAID' : (payMethod === 'COD' ? 'CASH TO COLLECT' : 'PENDING');
+        const amountLabel = (payMethod === 'COD' && !isPaid) ? 'Amount to Collect:' : 'Amount Paid:      ';
+        doc.text(`Payment Mode: ${payMethod}`);
+        doc.text(`Payment Status: ${payStatusLabel}`);
+        doc.text(`${amountLabel}                    Rs.${grandTotal.toFixed(2)}`);
 
         line();
 
